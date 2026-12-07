@@ -31,6 +31,8 @@
 
 ## 决策
 
+- 2026-12-06 19:45 退出桌面应用时同步停掉相关翻译服务（主人定）：本机装了开机自启 LaunchAgent 时，退出 AI Translate 一并优雅停掉 `aitd`（`SIGTERM`，以退出码 0 退出不触发 `KeepAlive` 重拉）及 `llama-server` 释放内存，下次打开 App 时自动 `kickstart` 拉起并立即加载模型；调试指定 `AIT_URL` / `AIT_HOME` 或一次性调试参数时不动主人的 LaunchAgent
+
 - 2026-11-12 08:57 自动翻译不只靠规则猜（主人定）：拿不准的英文页面问一句要不要翻译；按网站记住使用习惯，手动开两次设成「总是翻译」，自动翻译被还原两次设成「从不翻译」。没做的备选：自动模式只翻正文区（试用后误开仍烦人再做）、借用 Firefox 阅读模式的判断、让模型判断（都不建议）
 - 2026-11-11 21:42 自动翻译开始时在页面右下角显示提示条，带「这个网站不再自动翻译」「还原」（主人定）；GitHub 这类页面上的文件名、文件夹名、时间不翻
 - 2026-11-09 21:22 默认目标语言以设置为准（主人定）：翻译窗口、划词卡片、插件弹窗和划词卡片里换的目标语言只临时生效，不改设置里的默认值；插件弹窗的原文语言也只临时生效，默认自动检测
@@ -70,6 +72,8 @@
 
 ## 已完成
 
+- 2026-12-06 20:06 桌面应用退出时联动停掉 `aitd` 与 `llama-server`：排查确认退出后仍占 2.1 GB 内存的 `llama-server` 由独立开机自启 LaunchAgent（`com.listenergao.ai-translate.aitd`）拉起，原逻辑只停发布包内置 `aitd`、不管 LaunchAgent。改动：`AitdService` 新增 PID 解析、启动（`launchctl kickstart`）、优雅停止（`launchctl kill SIGTERM` 等最多 6 秒，避免非 0 退出触发 `KeepAlive` 重拉）与联动条件判断（`AIT_URL` / `AIT_HOME` 或 `--snapshot` / `--probe` / `--download-model` 时隔离）；`AitdHosting.decide` 增加 `launchAgent` 分支；`AitdSupervisor` 与 `AppDelegate` 在打开时自动拉起已停的 LaunchAgent 并立即触发模型加载、退出时一并停止（内置进程停止等待超时同步从 3 秒放宽至 6 秒，大于 `model.ts` 关闭 `llama-server` 的 5 秒超时）；重新安装到 `~/Applications/AI Translate.app` 并由主人退出复验通过
+
 - 2026-11-13 10:10 更新 README 的 7 张界面截图：用 v0.2.4 桌面 App 和插件重新截取翻译窗口、划词卡片、新手引导、翻译服务设置、网页双语翻译、网页划词卡片和工具栏弹窗；README 补充自动翻译提示、临时语言和截图端口说明
 - 2026-11-12 09:10 发布 GitHub Release v0.2.4（主人要求）：tag `v0.2.4` 指向 `d5a8129`，附 `AI-Translate-0.2.4-macos-arm64.zip`（47 MB，sha256 `4ceceab9…70c1`），正式版、标为 Latest；说明写了相比 0.2.3 的改进和修复、从旧版升级的方法。打包后解压核对 App 为 0.2.4 / 9、签名通过、插件 0.2.4，重新下载附件校验一致
 - 2026-11-12 09:08 版本 0.2.4（Build 9）（主人要求）：App、插件、aitd、命令行、core 版本号改成 0.2.4，Build 号 9；包含「进行中」里待主人试用确认的三项（目标语言只临时生效、自动翻译误开和漏开优化、拿不准就问和记住使用习惯）
@@ -89,9 +93,10 @@
 - 2026-10-21 22:04 Goal 9 收尾：按主人改写快捷键被占和不合规时的提示、快捷键页底部说明、辅助功能说明；Build 号改成 3
 - 2026-10-21 21:36 Goal 9 补充 2（主人要求）：8790 被占时 App 依次试后面的端口、上次用的优先，翻译、设置页地址、App 装的 `ait` 都跟着；插件去掉 8791 改回 8790 的旧迁移，连不上时提示核对服务地址；快捷键被占的提示改到标题右边加红色感叹号，放不下才放到下面；Build 号改成 2；`package-release.sh --no-zip` 只组装不打 zip
 - 2026-10-21 21:17 Goal 9 补充（主人要求）：「设置 → 翻译服务」加「Chrome 插件连接」，显示插件要填的本机翻译服务地址，可复制地址和密钥；App 打开或重启翻译服务时发现 8790 被别的程序占着，不再启动自己的 aitd，弹窗说明是哪个程序；新手引导、使用说明、README 同步
-- 2026-10-21 20:48 Goal 9 CP1~CP4：aitd 打成单文件、跟着 App 退出、选中的模型没有时用本机已有的；桌面应用带起 aitd、新手引导、复制密钥、安装命令行工具、从「下载」里打开时提示；插件连不上时提示打开桌面应用；发布包脚本 `scripts/package-release.sh`
 
 ## 最近验证
+
+- 2026-12-06 20:06 桌面应用退出与重启联动 LaunchAgent：`swift test --package-path apps/desktop` 107 条全过（新增 LaunchAgent 托管决策、PID 解析、联动条件判断与停止超时用例）；`scripts/install-desktop.sh install` 安装后真机实测：退出 App 3 秒内 `AI Translate`、`aitd`、`llama-server` 均退出，`launchctl print` 显示 `state = not running`、`last exit code = 0`，8790/8791 无监听；重开 App 约 1 秒自动拉起 `aitd` 并加载 `Q8_0` 至 `/api/status` 返回 `ready`；主人手动退出后再次复核进程、端口与 LaunchAgent 均干净停止。未验证：发布包内置运行时的 6 秒超时兜底分支仅由代码核对和单测覆盖
 
 - 2026-11-13 10:10 README 配图：v0.2.4 App 连任务专用本机 aitd 和 Q4_K_M 实测翻译并截图，插件用项目内 Playwright Chromium 截图；逐张目视核对 7 张图片、README 引用均存在且非空，`git diff --check` 通过。没有修改产品代码
 - 2026-11-12 09:08 版本 0.2.4（Build 9）提交前：typecheck 通过，`npm test` 208 条、Swift 单测 104 条全过（e2e 53 条在 08:57 插件改完后全过，之后只改了版本号）
@@ -112,4 +117,3 @@
 - 2026-10-21 21:17 Goal 9 插件连接和端口被占：Swift 单测 94 条全过；重新打包后从 zip 里的 App 实测，端口被 Python 占着时不起 aitd、数据目录不生成文件，空闲端口照常带起 aitd、`kill -9` App 后端口空出；设置页「Chrome 插件连接」和引导完成页截图核对
 - 2026-10-21 20:48 Goal 9 CP2~CP4：发布包在新目录解压后清单 35 个文件 sha256 全对、签名完整、插件文件夹能被 Chromium 加载；全新数据目录、别的端口实测：App 带起 aitd 和模型能翻译，`kill -9` 后 0.4 秒内子进程都退出，正常退出后也都停；已有 aitd 时不另起；空数据目录 → 放模型、设为当前 → 翻译正常；加下载标记后 `spctl` 拒绝；typecheck 通过，`npm test` 206 条、Swift 单测 93 条、e2e 44 条全过
 - 2026-10-21 19:00 Goal 9 CP0 实测：llama.cpp 官方 b11669 包（和 Homebrew 版同一提交）只依赖包内的库，放进模拟 App 能用 GPU，生成 124 tok/s（Homebrew 118）；esbuild 打的 aitd 单文件在没有 Homebrew、nvm 的干净环境里用 App 里的 Node 跑通翻译和缓存；由内到外签名后 `codesign --verify --deep --strict` 通过，zip 46 MB，解压后签名完整；`spctl` 对没公证的 App 一律拒绝，同事第一次打开要「仍要打开」
-- 2026-10-21 18:12 分享前检查：从仓库全新克隆、用全新数据目录模拟同事电脑：`npm ci`、typecheck、`npm test` 203 条、插件和命令行构建、桌面应用从零编译（12 秒）和 87 条单测全过；没下模型时 aitd 和 `ait` 都提示先运行 `download-model.sh`，放好模型后不用重启下一次翻译就自动加载（1.1 秒）。改完逗号后桌面应用编译和 87 条单测再过一遍；两个脚本找 nvm 的逻辑在默认位置和找不到时各测一次

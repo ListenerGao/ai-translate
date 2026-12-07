@@ -94,6 +94,8 @@ public enum PortUse: Sendable, Equatable {
 public enum AitdHosting: Sendable, Equatable {
   /** 已经有 aitd 在跑（开机自启、npm run aitd）：直接用 */
   case existing(port: Int)
+  /** 本机装了开机自启（LaunchAgent）但当前停着：用 launchctl 拉起 */
+  case launchAgent(port: Int)
   /** 没有：在这个空端口启动 App 里带的 */
   case embedded(port: Int)
   /** 没有，App 里也没带（开发装的 App）：提示怎么启动 */
@@ -101,13 +103,21 @@ public enum AitdHosting: Sendable, Equatable {
   /** 要试的端口都被别的程序占着：说明原因 */
   case allTaken
 
-  /** 先看这些端口上有没有 aitd 在跑（有就用）；没有再在第一个空端口启动 App 里带的 */
-  public static func decide(candidates: [Int], hasRuntime: Bool, probe: @Sendable (Int) async -> PortUse) async -> AitdHosting {
+  /** 先看这些端口上有没有 aitd 在跑（有就用）；没有时，装了开机自启且默认端口空着就拉起它；否则 App 带了就在第一个空端口启动自己的 */
+  public static func decide(
+    candidates: [Int],
+    hasRuntime: Bool,
+    hasLaunchAgent: Bool = false,
+    probe: @Sendable (Int) async -> PortUse
+  ) async -> AitdHosting {
     var uses: [Int: PortUse] = [:]
     for port in candidates {
       let use = await probe(port)
       if use == .aitd { return .existing(port: port) }
       uses[port] = use
+    }
+    if hasLaunchAgent, uses[AitdPorts.defaultPort] == .free {
+      return .launchAgent(port: AitdPorts.defaultPort)
     }
     guard hasRuntime else { return .missing }
     if let port = candidates.first(where: { uses[$0] == .free }) { return .embedded(port: port) }

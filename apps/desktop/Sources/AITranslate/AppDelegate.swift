@@ -39,8 +39,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   ) { [weak self] target in
     self?.translateWindow.model.target = target
   }
-  /** 发布包里的 App 自己带起 aitd（Goal 9）；开发装的 App 里没带，照旧连开机自启的 */
-  private lazy var supervisor = AitdSupervisor(client: client, remembers: ProcessInfo.processInfo.environment["AIT_URL"] == nil)
+  /** 托管本机 aitd：发布包带起内置 aitd，开发版联动启停已安装的 LaunchAgent；退出 App 时一并停止 */
+  private lazy var supervisor = AitdSupervisor(
+    client: client,
+    remembers: ProcessInfo.processInfo.environment["AIT_URL"] == nil,
+    managesLaunchAgent: AitdService.shouldManageLaunchAgent(environment: ProcessInfo.processInfo.environment, arguments: CommandLine.arguments)
+  )
   private lazy var onboarding = OnboardingWindowController(models: models) { [weak self] in
     self?.settingsWindow.show(page: .models)
   }
@@ -71,13 +75,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     hotKeys.registerAll()
     show(.checking)
     refresh()
-    // 没有 aitd 在跑就启动 App 里带的；能用了再看要不要弹新手引导（本机一个模型都没有）
+    // 没有 aitd 在跑就拉起 LaunchAgent 或启动 App 里带的；能用了再看要不要弹新手引导（本机一个模型都没有）
     Task {
       await supervisor.ensureRunning()
       refresh()
       settingsWindow.refreshIfOpen()
       if let problem = supervisor.problem { alert("翻译服务没能启动", problem) }
       if !CommandLine.arguments.contains(where: { $0.hasPrefix("--") }), ModelSource.needsModel(try? await client.models()) { onboarding.show() }
+      for _ in 0..<10 {
+        try? await Task.sleep(for: .seconds(1))
+        if case .running = state { break }
+        if case .starting = state {
+          refresh()
+          settingsWindow.refreshIfOpen()
+        } else {
+          break
+        }
+      }
     }
     timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
       Task { @MainActor in self?.refresh() }
@@ -233,8 +247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     aboutWindow.show()
   }
 
-  /** 点 Dock 图标：没有打开的窗口时打开翻译窗口 */
-  /** 退出 App 时停掉自己带起来的 aitd（它会先停模型）；开机自启的不管 */
+  /** 退出 App 时停掉自己带起来的 aitd 或联动的 LaunchAgent aitd（它会先停模型再退出） */
   func applicationWillTerminate(_ notification: Notification) {
     supervisor.stop()
   }

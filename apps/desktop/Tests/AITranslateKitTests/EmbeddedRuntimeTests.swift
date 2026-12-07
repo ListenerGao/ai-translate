@@ -71,15 +71,22 @@ struct EmbeddedRuntimeTests {
     #expect(AitdPorts.llamaPort(after: 8790) { _ in false } == nil)
   }
 
-  @Test("用哪个 aitd：要试的端口上已经有在跑的就用（主人的开机自启）；没有时 App 带了就在第一个空端口启动自己的，没带就提示；都被占着就说明")
+  @Test("用哪个 aitd：要试的端口上已经有在跑的就用；没有时装了 LaunchAgent 且 8790 空着就拉起它；否则 App 带了就在第一个空端口启动自己的，没带就提示；都被占着就说明")
   func hosting() async {
-    func decide(_ uses: [Int: PortUse], hasRuntime: Bool = true) async -> AitdHosting {
-      await AitdHosting.decide(candidates: Array(8790...8793), hasRuntime: hasRuntime) { uses[$0] ?? .free }
+    func decide(_ uses: [Int: PortUse], hasRuntime: Bool = true, hasLaunchAgent: Bool = false) async -> AitdHosting {
+      await AitdHosting.decide(candidates: Array(8790...8793), hasRuntime: hasRuntime, hasLaunchAgent: hasLaunchAgent) { uses[$0] ?? .free }
     }
     #expect(await decide([8790: .aitd]) == .existing(port: 8790))
     #expect(await decide([8790: .aitd], hasRuntime: false) == .existing(port: 8790))
+    #expect(await decide([8790: .aitd], hasRuntime: false, hasLaunchAgent: true) == .existing(port: 8790))
     #expect(await decide([:]) == .embedded(port: 8790))
     #expect(await decide([:], hasRuntime: false) == .missing)
+    // 装了 LaunchAgent 且 8790 空着：拉起 LaunchAgent
+    #expect(await decide([:], hasRuntime: false, hasLaunchAgent: true) == .launchAgent(port: 8790))
+    #expect(await decide([:], hasRuntime: true, hasLaunchAgent: true) == .launchAgent(port: 8790))
+    // 8790 被别的程序占着：不强拉 LaunchAgent，有内置运行时换端口，没有则 missing
+    #expect(await decide([8790: .other], hasRuntime: true, hasLaunchAgent: true) == .embedded(port: 8791))
+    #expect(await decide([8790: .other], hasRuntime: false, hasLaunchAgent: true) == .missing)
     // 8790 被别的程序占着：依次试，用 8791
     #expect(await decide([8790: .other]) == .embedded(port: 8791))
     #expect(await decide([8790: .other, 8791: .other]) == .embedded(port: 8792))
@@ -87,6 +94,79 @@ struct EmbeddedRuntimeTests {
     #expect(await decide([8790: .other, 8792: .aitd]) == .existing(port: 8792))
     #expect(await decide([8790: .other, 8791: .other, 8792: .other, 8793: .other]) == .allTaken)
     #expect(await decide([8790: .other], hasRuntime: false) == .missing)
+  }
+
+  @Test("LaunchAgent PID 解析：运行中解析出 pid；停掉、无 pid 或非法值返回 nil")
+  func parseLaunchAgentPid() {
+    let running = """
+      gui/505/com.listenergao.ai-translate.aitd = {
+      \tstate = running
+      \truns = 1
+      \tpid = 11029
+      }
+      """
+    #expect(AitdService.parsePid(from: running) == 11029)
+
+    let stopped = """
+      gui/505/com.listenergao.ai-translate.aitd = {
+      \tstate = not running
+      \tlast exit code = 0
+      }
+      """
+    #expect(AitdService.parsePid(from: stopped) == nil)
+    #expect(AitdService.parsePid(from: "state = not running\npid = 11029\n") == nil)
+    #expect(AitdService.parsePid(from: "pid = 0\n") == nil)
+    #expect(AitdService.parsePid(from: "pid = abc\n") == nil)
+    #expect(AitdService.parsePid(from: "") == nil)
+  }
+
+  @Test("是否联动管理 LaunchAgent：普通打开为 true；指定 AIT_URL / AIT_HOME 或一次性调试参数为 false")
+  func shouldManageLaunchAgent() {
+    #expect(AitdService.shouldManageLaunchAgent(environment: [:], arguments: ["AITranslate"]))
+    #expect(AitdService.shouldManageLaunchAgent(environment: [:], arguments: ["AITranslate", "--dark"]))
+    #expect(!AitdService.shouldManageLaunchAgent(environment: ["AIT_URL": "http://127.0.0.1:8795"], arguments: ["AITranslate"]))
+    #expect(!AitdService.shouldManageLaunchAgent(environment: ["AIT_HOME": "/tmp/ait"], arguments: ["AITranslate"]))
+    #expect(!AitdService.shouldManageLaunchAgent(environment: [:], arguments: ["AITranslate", "--snapshot", "/tmp/a.png"]))
+    #expect(!AitdService.shouldManageLaunchAgent(environment: [:], arguments: ["AITranslate", "--probe", "/tmp/p.txt"]))
+    #expect(!AitdService.shouldManageLaunchAgent(environment: [:], arguments: ["AITranslate", "--download-model", "Q4_K_M", "/tmp/d"]))
+  }
+
+  @Test("停止 LaunchAgent：没在跑不发信号；发信号后等到进程退出返回 true；超时仍存活返回 false")
+  func stopLaunchAgent() {
+    // 没在跑：不发信号
+    var sent = 0
+    #expect(!AitdService.stop(timeout: 0.05, runningPid: { nil }, sendSignal: { sent += 1; return true }, isAlive: { _ in true }, sleep: { _ in }))
+    #expect(sent == 0)
+
+    // 发送信号失败
+    #expect(!AitdService.stop(timeout: 0.05, runningPid: { 123 }, sendSignal: { false }, isAlive: { _ in true }, sleep: { _ in }))
+
+    // 发信号后检查两次退出
+    var checks = 0
+    var sleeps = 0
+    let stopped = AitdService.stop(
+      timeout: 0.2,
+      runningPid: { 123 },
+      sendSignal: { true },
+      isAlive: { pid in
+        #expect(pid == 123)
+        checks += 1
+        return checks < 3
+      },
+      sleep: { _ in sleeps += 1 }
+    )
+    #expect(stopped)
+    #expect(sleeps == 2)
+
+    // 超时仍存活返回 false
+    let timedOut = AitdService.stop(
+      timeout: 0.02,
+      runningPid: { 456 },
+      sendSignal: { true },
+      isAlive: { _ in true },
+      sleep: { usleep(useconds_t($0 * 1_000_000)) }
+    )
+    #expect(!timedOut)
   }
 
   @Test("App 换了端口：client 的所有副本都改连新端口")
