@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startAitd } from "../../apps/server/src/app.ts";
 import { ManagedModel } from "../../apps/server/src/model.ts";
+import { rustAitd, startRustAitd } from "../rust-aitd.ts";
 import { API_KEY, expect, test, toggle, translatedIds } from "./fixtures.ts";
 
 const FAKE_LLAMA = fileURLToPath(new URL("../fake-llama-server.sh", import.meta.url));
@@ -42,9 +43,13 @@ test("3 模型已休眠：弹窗显示「已休眠」；开启翻译后模型自
   // 单独起一个自己管模型的 aitd，模型用假的 llama-server，一开始是停着的
   const home = mkdtempSync(join(tmpdir(), "ait-e2e-managed-"));
   mkdirSync(join(home, "models"));
-  writeFileSync(join(home, "models", "model.gguf"), "");
-  const model = new ManagedModel({ command: FAKE_LLAMA, modelFile: join(home, "models", "model.gguf"), quant: "Q8_0", port: await freePort(), runDir: join(home, "run"), pollMs: 20 });
-  const server = await startAitd({ port: 0, apiKey: API_KEY, home, model, version: "e2e" });
+  const modelFile = join(home, "models", "Index-Translate-2B.Q8_0.gguf");
+  writeFileSync(modelFile, "");
+  const modelPort = await freePort();
+  const model = new ManagedModel({ command: FAKE_LLAMA, modelFile, quant: "Q8_0", port: modelPort, runDir: join(home, "run"), pollMs: 20 });
+  const server = rustAitd
+    ? await startRustAitd({ port: 0, key: API_KEY, home, command: FAKE_LLAMA, modelPort })
+    : await startAitd({ port: 0, apiKey: API_KEY, home, model, version: "e2e" });
   try {
     await background.evaluate((s) => chrome.storage.local.set(s), { endpoint: server.url, apiKey: API_KEY });
     const page = await context.newPage();

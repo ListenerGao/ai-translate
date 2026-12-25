@@ -26,6 +26,7 @@ declare global {
 
   interface RequestInit {
     method?: string;
+    redirect?: "error";
     headers?: Record<string, string>;
     body?: string;
     signal?: AbortSignal;

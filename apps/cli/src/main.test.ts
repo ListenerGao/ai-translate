@@ -9,23 +9,27 @@ import { join } from "node:path";
 import { after, afterEach, before, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { BUILTIN_GLOSSARY, buildPrompt, matchGlossary } from "@ai-translate/core";
-import { startAitd, type Aitd } from "../../server/src/app.ts";
+import { startAitd } from "../../server/src/app.ts";
+import { rustAitd, startRustAitd } from "../../../tests/rust-aitd.ts";
 import { ExternalModel } from "../../server/src/model.ts";
 import { startMockServer, type MockServer } from "../../../tests/mock-server.ts";
 
 const MAIN = fileURLToPath(new URL("./main.ts", import.meta.url));
 const KEY = "cli-test-key";
-const MODEL_KEY = "cli-model-key";
+const MODEL_KEY = rustAitd ? KEY : "cli-model-key";
+const rustCli = process.env.AIT_TEST_BINARY;
 
 let mock: MockServer;
-let aitd: Aitd;
+let aitd: { url: string; close(): Promise<void> };
 let home: string;
 let aitdHome: string;
 
 before(async () => {
   mock = await startMockServer({ apiKey: MODEL_KEY });
   aitdHome = mkdtempSync(join(tmpdir(), "ait-cli-aitd-"));
-  aitd = await startAitd({ port: 0, apiKey: KEY, home: aitdHome, model: new ExternalModel({ endpoint: mock.url, apiKey: MODEL_KEY }), version: "test" });
+  aitd = rustAitd
+    ? await startRustAitd({ port: 0, key: KEY, home: aitdHome, modelUrl: mock.url })
+    : await startAitd({ port: 0, apiKey: KEY, home: aitdHome, model: new ExternalModel({ endpoint: mock.url, apiKey: MODEL_KEY }), version: "test" });
   home = mkdtempSync(join(tmpdir(), "ait-cli-home-"));
   writeFileSync(join(home, "api-key"), KEY, { mode: 0o600 });
 });
@@ -49,7 +53,7 @@ interface Run {
 
 function ait(args: string[], options: { input?: string; env?: Record<string, string>; cwd?: string } = {}): Promise<Run> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", MAIN, ...args], {
+    const child = spawn(rustCli ?? process.execPath, rustCli ? args : ["--disable-warning=ExperimentalWarning", MAIN, ...args], {
       env: { ...process.env, AIT_HOME: home, AIT_URL: aitd.url, ...options.env },
       cwd: options.cwd ?? process.cwd(),
     });
@@ -135,7 +139,8 @@ describe("ait", () => {
   test("status：显示 aitd、模型、队列、缓存", async () => {
     const run = await ait(["status"]);
     assert.equal(run.code, 0);
-    assert.match(run.stdout, /^aitd test 正常/);
+    const expectedVersion = rustAitd ? JSON.parse(readFileSync(new URL("../../server/package.json", import.meta.url), "utf8")).version : "test";
+    assert.ok(run.stdout.startsWith(`aitd ${expectedVersion} 正常`));
     assert.match(run.stdout, /模型：Index-Translate-2B，运行中/);
     assert.match(run.stdout, /缓存：\d+ 条/);
   });

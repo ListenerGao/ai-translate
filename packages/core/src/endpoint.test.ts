@@ -1,6 +1,33 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { checkLocalEndpoint } from "./endpoint.ts";
+import { aitdCall, aitdHealth } from "./aitd-client.ts";
+import { createServer } from "node:http";
+import { once } from "node:events";
+
+test("本机服务重定向时不转发请求或密钥", async () => {
+  let forwarded = 0;
+  const server = createServer((req, res) => {
+    if (req.url === "/redirected") {
+      forwarded++;
+      res.end("{}");
+      return;
+    }
+    res.writeHead(307, { location: "/redirected" }).end();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const endpoint = `http://127.0.0.1:${address.port}`;
+  try {
+    assert.equal(await aitdHealth(endpoint), null);
+    await assert.rejects(aitdCall({ endpoint, apiKey: "test" }, "/api/translate", { method: "POST", body: "{}" }, { timeoutMs: 2000 }), { code: "unreachable" });
+    assert.equal(forwarded, 0);
+  } finally {
+    server.close();
+  }
+});
 
 describe("checkLocalEndpoint", () => {
   test("本机地址通过，返回 origin", () => {

@@ -3,7 +3,9 @@
 // 行内元素（a、strong、span 等）的文字算进外层段落；flex / grid 容器本身不算段落（多是按钮、工具栏这类界面），
 // 但浏览器会把它的子元素当成块，子元素里的文字照样能被找到。
 
-import { plainText, type InlineNode } from "@ai-translate/core";
+import type { InlineNode } from "@ai-translate/core";
+import { already_target as isAlreadyTarget } from "ait-wasm";
+import { plainText } from "./markup.ts";
 import { isIdentifier, isMonospace } from "./text-rules.ts";
 
 // 落在这些元素里面的文字不翻：代码、导航、菜单、表单、可编辑区域、隐藏给读屏软件的区域、插件自己插入的节点等。
@@ -211,16 +213,7 @@ export function insertionPoint(el: Element): ChildNode | null {
  * 已经是目标语言就不翻。目前只对中日韩目标按文字比例判断，够快、不用异步；
  * 其他目标语言一律翻译。
  */
-export function isAlreadyTarget(text: string, target: string): boolean {
-  const letters = text.match(/\p{L}/gu)?.length ?? 0;
-  if (letters === 0) return false;
-  const t = target.toLowerCase();
-  const count = (re: RegExp) => text.match(re)?.length ?? 0;
-  if (t.startsWith("zh")) return count(/\p{Script=Han}/gu) / letters > 0.5;
-  if (t === "ja") return count(/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/gu) / letters > 0.5;
-  if (t === "ko") return count(/\p{Script=Hangul}/gu) / letters > 0.5;
-  return false;
-}
+export { isAlreadyTarget };
 
 /** 块到视口的距离（像素），在视口内为 0 */
 export function viewportDistance(el: Element): number {

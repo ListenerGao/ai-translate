@@ -89,6 +89,7 @@ export class LlamaServerTranslator implements Translator {
     try {
       res = await doFetch(`${base}/v1/chat/completions`, {
         method: "POST",
+        redirect: "error",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey.trim()}` },
         body: JSON.stringify({
           model: profile.serverModel,

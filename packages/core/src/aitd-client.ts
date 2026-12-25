@@ -71,7 +71,7 @@ export async function aitdCall(
   const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]);
   let res: Response;
   try {
-    res = await fetch(`${base}${path}`, { ...init, headers: { ...init.headers, Authorization: `Bearer ${config.apiKey.trim()}` }, signal });
+    res = await fetch(`${base}${path}`, { ...init, headers: { ...init.headers, Authorization: `Bearer ${config.apiKey.trim()}` }, signal, redirect: "error" });
   } catch (err) {
     if (options.signal?.aborted) throw options.signal.reason ?? err;
     if (timeout.aborted) throw new TranslateError("timeout");
@@ -153,7 +153,7 @@ export async function aitdHealth(endpoint: string): Promise<number | null> {
   const checked = checkLocalEndpoint(endpoint);
   if (!checked.ok) return null;
   try {
-    const res = await fetch(`${checked.base}/health`, { signal: AbortSignal.timeout(1500) });
+    const res = await fetch(`${checked.base}/health`, { signal: AbortSignal.timeout(1500), redirect: "error" });
     if (!res.ok) return null;
     return ((await res.json()) as { api?: number }).api ?? null;
   } catch {

@@ -17,9 +17,16 @@
     "e2e": "npm run build && PLAYWRIGHT_BROWSERS_PATH=0 playwright test",
     "check-page": "PLAYWRIGHT_BROWSERS_PATH=0 node scripts/check-page.mjs",
     "aitd": "node --disable-warning=ExperimentalWarning apps/server/src/main.ts",
+    "aitd:rust": "cargo run --locked --release -p aitd",
+    "ait:rust": "cargo run --locked --release -p ait --",
+    "test:rust": "cargo test --locked --workspace && cargo build --locked --release -p ait -p aitd && AIT_TEST_BINARY=${CARGO_TARGET_DIR:-target}/release/ait AITD_TEST_BINARY=${CARGO_TARGET_DIR:-target}/release/aitd node --test apps/cli/src/main.test.ts",
+    "e2e:rust": "cargo build --locked --release -p aitd && AITD_TEST_BINARY=${CARGO_TARGET_DIR:-target}/release/aitd npm run e2e",
     "qa": "node --disable-warning=ExperimentalWarning scripts/qa.ts",
     "ait": "node --disable-warning=ExperimentalWarning apps/cli/src/main.ts",
     "desktop:build": "scripts/install-desktop.sh build",
+    "desktop:rust:build": "bash scripts/build-desktop-rust.sh",
+    "desktop:rust:test": "cargo test --locked -p ai-translate-desktop && cargo build --locked -p ai-translate-desktop -p aitd -p ait && python3 tests/desktop-rust.py",
+    "release:rust": "scripts/package-release-rust.sh",
     "desktop:test": "swift test --package-path apps/desktop"
   },
   "devDependencies": {

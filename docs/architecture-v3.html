@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ai-translate 架构 V3（Rust 原生版）</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;700&family=Noto+Serif+SC:wght@600;700&display=swap">
+<style>
+:root {
+  --bg: #F5F6F8;
+  --surface: #FFFFFF;
+  --panel: #EDF0F5;
+  --fg: #18202C;
+  --muted: #5A6375;
+  --line: #C5CCD8;
+  --accent: #2753C8;
+  --accent-soft: #E5ECFB;
+  --warn: #8F5400;
+  --warn-soft: #FBEFD9;
+  --font-display: "Noto Serif SC", "Songti SC", serif;
+  --font-body: "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0F131A; --surface: #171C25; --panel: #131821; --fg: #E3E7EE; --muted: #9AA3B5;
+    --line: #353D4C; --accent: #86A5FF; --accent-soft: #1C2742; --warn: #F0B35A; --warn-soft: #2B2315;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0F131A; --surface: #171C25; --panel: #131821; --fg: #E3E7EE; --muted: #9AA3B5;
+  --line: #353D4C; --accent: #86A5FF; --accent-soft: #1C2742; --warn: #F0B35A; --warn-soft: #2B2315;
+  color-scheme: dark;
+}
+
+body { margin: 0; background: var(--bg); color: var(--fg); font-family: var(--font-body); font-size: 15px; line-height: 1.75; }
+.page {
+  max-width: 960px; margin: 0 auto; display: grid; gap: 52px;
+  padding-block: 44px 72px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+section, header { display: grid; gap: 14px; min-width: 0; }
+.eyebrow { font-family: var(--font-mono); font-size: 12px; letter-spacing: .04em; color: var(--muted); margin: 0; }
+h1 { font-family: var(--font-display); font-weight: 700; font-size: clamp(26px, 4.2vw, 34px); line-height: 1.3; margin: 0; text-wrap: balance; }
+h2 { font-family: var(--font-display); font-weight: 600; font-size: 21px; line-height: 1.4; margin: 0; text-wrap: balance; }
+h3 { font-size: 15px; font-weight: 700; margin: 0; }
+p { margin: 0; }
+.lead { font-size: 16px; max-width: 740px; }
+.note { max-width: 740px; font-size: 14.5px; }
+code { font-family: var(--font-mono); font-size: .86em; background: var(--panel); border: 1px solid var(--line); padding: 0 5px; border-radius: 4px; word-break: break-word; }
+a { color: var(--accent); text-underline-offset: 3px; }
+
+figure { margin: 0; display: grid; gap: 10px; min-width: 0; }
+.diagram { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+.diagram svg { display: block; width: 100%; min-width: 760px; height: auto; }
+figcaption { color: var(--muted); font-size: 13.5px; max-width: 740px; }
+
+svg text { font-family: var(--font-body); }
+.box { fill: var(--surface); stroke: var(--line); stroke-width: 1.2; }
+.box-rust { fill: var(--surface); stroke: var(--accent); stroke-width: 1.5; }
+.box-dash { fill: var(--bg); stroke: var(--muted); stroke-width: 1.2; stroke-dasharray: 5 4; }
+.container { fill: var(--panel); stroke: var(--line); stroke-width: 1.2; }
+.container-rust { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.4; }
+.t { fill: var(--fg); font-size: 13px; font-weight: 700; }
+.t-main { fill: var(--accent); font-size: 13px; font-weight: 700; }
+.t-muted { fill: var(--muted); font-size: 13px; font-weight: 700; }
+.s { fill: var(--muted); font-size: 11px; }
+.m { font-family: var(--font-mono); }
+.lbl { fill: var(--muted); font-size: 11px; }
+.lbl-main { fill: var(--accent); font-size: 11px; font-weight: 500; }
+.eb { fill: var(--muted); font-size: 11px; font-weight: 500; letter-spacing: .06em; }
+.eb-main { fill: var(--accent); font-size: 11px; font-weight: 700; letter-spacing: .06em; }
+.e { stroke: var(--muted); stroke-width: 1.4; fill: none; }
+.e-main { stroke: var(--accent); stroke-width: 2; fill: none; }
+.e-new { stroke: var(--accent); stroke-width: 1.6; fill: none; stroke-dasharray: 5 4; }
+.ah { fill: var(--muted); }
+.ah-main { fill: var(--accent); }
+
+.grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px 36px; }
+.grid2 > div { border-top: 1px solid var(--line); padding-top: 12px; display: grid; gap: 4px; align-content: start; min-width: 0; }
+.grid2 p { font-size: 14.5px; }
+
+table { border-collapse: collapse; width: 100%; max-width: 880px; font-size: 14px; }
+th, td { text-align: left; vertical-align: top; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+th { color: var(--muted); font-weight: 500; font-size: 13px; }
+td:first-child { white-space: nowrap; font-weight: 500; }
+.tbl { overflow-x: auto; }
+.safe { margin: 0; padding-left: 20px; display: grid; gap: 8px; max-width: 760px; font-size: 14.5px; }
+
+footer { border-top: 1px solid var(--line); padding-top: 16px; color: var(--muted); font-size: 13px; display: grid; gap: 6px; }
+footer ul { margin: 0; padding-left: 18px; }
+
+@media (max-width: 640px) {
+  .grid2 { grid-template-columns: 1fr; }
+  .page { gap: 40px; }
+}
+</style>
+</head>
+<body>
+<main class="page">
+  <header>
+    <p class="eyebrow">ai-translate · 架构 V3 · 2026-12-25（rust 分支候选，正式切换待验收）</p>
+    <h1>一份 Rust 共享核心，全端原生离线运行</h1>
+    <p class="lead">V3 在保持 HTTP API 1、数据目录、SQLite 缓存格式和本机隐私边界完全兼容的前提下，将共享翻译核心、本机服务 <code>aitd</code>、命令行 <code>ait</code> 和 macOS 桌面应用迁至 Rust 原生实现，浏览器插件通过内嵌 WebAssembly 复用同一核心。Apple Silicon 发布包直接分发原生 arm64 二进制与固定版本 <code>llama-server</code>，不再携带 Node.js。V1、V2 保留不改。</p>
+  </header>
+
+  <section>
+    <h2>整体结构</h2>
+    <figure>
+      <div class="diagram">
+        <svg viewBox="0 0 990 540" role="img" aria-label="架构 V3 图：共享核心 crates/core 编译为原生库和 WebAssembly。浏览器插件通过内嵌 Wasm 与 TypeScript 接入层连向 aitd；原生命令行 ait 与 Rust AppKit 桌面应用同样连向本机 Rust aitd。aitd 管理调度、SQLite 缓存、术语表与固定版本 llama-server，发布包不含 Node.js。">
+          <defs>
+            <marker id="v3a" viewBox="0 0 10 10" refX="10" refY="5" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path class="ah" d="M0,0 L10,5 L0,10 z"/></marker>
+            <marker id="v3m" viewBox="0 0 10 10" refX="10" refY="5" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto-start-reverse"><path class="ah-main" d="M0,0 L10,5 L0,10 z"/></marker>
+          </defs>
+
+          <!-- 顶部共享核心 -->
+          <rect class="container-rust" x="20" y="16" width="950" height="70" rx="12"/>
+          <text class="eb-main" x="38" y="38">共享核心 · crates/core（Rust · 无 IO / 无浏览器依赖）</text>
+          <text class="s" x="38" y="58">语言代码 · 提示词（instTrans）· 术语表解析与匹配 · 段内标记与校验 · ICU4X 排序与 SHA-256 缓存键 · Markdown / SRT 拆段与重组 · 调度算法</text>
+          <text class="s m" x="38" y="75">原生编译 → aitd / ait / desktop-rust  |  WebAssembly 编译 → crates/extension-wasm（内嵌到插件脚本）</text>
+
+          <!-- 三个入口 -->
+          <text class="eb" x="20" y="114">入口</text>
+          <rect class="box-rust" x="20" y="126" width="225" height="96" rx="10"/>
+          <text class="t-main" x="36" y="150">Chrome / Edge 插件</text>
+          <text class="s" x="36" y="170">TS 接入层（DOM / 扩展 API）</text>
+          <text class="s" x="36" y="187">内嵌 Wasm（术语 / 标记 / 调度）</text>
+          <text class="s m" x="36" y="207">lane: interactive</text>
+
+          <rect class="box-rust" x="20" y="246" width="225" height="86" rx="10"/>
+          <text class="t-main" x="36" y="270">命令行 ait（Rust 原生）</text>
+          <text class="s" x="36" y="291">文字 · Markdown · SRT 字幕</text>
+          <text class="s m" x="36" y="311">lane: batch · Helpers/ait</text>
+
+          <rect class="box-rust" x="20" y="356" width="225" height="114" rx="10"/>
+          <text class="t-main" x="36" y="380">桌面应用（Rust + objc2 + AppKit）</text>
+          <text class="s" x="36" y="400">翻译窗口 · 文件卡片 · 划词卡片</text>
+          <text class="s" x="36" y="418">菜单栏 · Carbon 快捷键 · 模型管理</text>
+          <text class="s" x="36" y="436">托管内置 aitd / 联动 LaunchAgent</text>
+          <text class="s m" x="36" y="456">interactive / batch</text>
+
+          <line class="e-main" x1="245" y1="174" x2="298" y2="174" marker-end="url(#v3m)"/>
+          <text class="lbl-main" x="272" y="167" text-anchor="middle">API 1</text>
+          <line class="e-main" x1="245" y1="289" x2="298" y2="289" marker-end="url(#v3m)"/>
+          <text class="lbl-main" x="272" y="282" text-anchor="middle">API 1</text>
+          <line class="e-main" x1="245" y1="413" x2="298" y2="413" marker-end="url(#v3m)"/>
+          <text class="lbl-main" x="272" y="406" text-anchor="middle">API 1</text>
+
+          <!-- aitd -->
+          <rect class="container" x="300" y="114" width="400" height="366" rx="12"/>
+          <text class="eb-main" x="320" y="136">aitd · Rust 原生（axum + tokio + rusqlite）· 127.0.0.1:8790</text>
+
+          <rect class="box" x="320" y="148" width="360" height="46" rx="8"/>
+          <text class="t" x="336" y="167">鉴权与来源检查</text>
+          <text class="s" x="336" y="185">常时比较 Bearer 密钥 · 仅本机 Host · 拒绝网页 Origin · 无 CORS</text>
+
+          <rect class="box" x="320" y="203" width="360" height="46" rx="8"/>
+          <text class="t" x="336" y="222">双通道调度队列</text>
+          <text class="s" x="336" y="240">并发 4 · interactive 优先 · batch 上限 3 · 断连自动撤销未开始段落</text>
+
+          <rect class="box" x="320" y="258" width="360" height="46" rx="8"/>
+          <text class="t" x="336" y="277">SQLite 缓存 · 术语表（新旧双向兼容）</text>
+          <text class="s" x="336" y="295">cache.db（ICU4X en-US 键兼容）· glossary.txt · settings.json</text>
+
+          <rect class="box" x="320" y="313" width="360" height="46" rx="8"/>
+          <text class="t" x="336" y="332">文档接口与模型管理</text>
+          <text class="s" x="336" y="350">/api/translate-document · /api/models 切换与删除保护</text>
+
+          <rect class="box" x="320" y="368" width="360" height="46" rx="8"/>
+          <text class="t" x="336" y="387">模型进程管理</text>
+          <text class="s" x="336" y="405">一次性密钥 · 预热 / 休眠 · 孤儿回收 · 父进程退出清理</text>
+
+          <rect class="box" x="320" y="423" width="360" height="44" rx="8"/>
+          <text class="t" x="336" y="442">结构化隐私日志</text>
+          <text class="s" x="336" y="459">仅记录事件、计数、耗时与错误码，不写原文、译文与密钥</text>
+
+          <!-- 右边：llama-server、模型文件、外网下载 -->
+          <rect class="box" x="760" y="126" width="210" height="90" rx="10"/>
+          <text class="t" x="776" y="150">llama-server :8791</text>
+          <text class="s m" x="776" y="170">b11669 · -np 4 · --cache-ram 0</text>
+          <text class="s" x="776" y="189">官方 arm64 包 · 校验 SHA-256</text>
+          <text class="s" x="776" y="206">一次性密钥，仅 aitd 可连</text>
+          <line class="e-main" x1="680" y1="170" x2="758" y2="170" marker-end="url(#v3m)"/>
+          <text class="lbl-main" x="719" y="162" text-anchor="middle">翻译</text>
+          <path class="e" d="M680,391 H736 V198 H758" marker-end="url(#v3a)"/>
+          <text class="lbl" x="710" y="383" text-anchor="middle">启停</text>
+
+          <rect class="box" x="760" y="256" width="210" height="74" rx="10"/>
+          <text class="t" x="776" y="278">本机数据目录</text>
+          <text class="s" x="776" y="297">models/ · cache.db · api-key</text>
+          <text class="s" x="776" y="315">glossary.txt · settings.json</text>
+          <line class="e" x1="865" y1="216" x2="865" y2="254" marker-end="url(#v3a)"/>
+          <text class="lbl" x="873" y="240">加载 GGUF</text>
+
+          <rect class="box-dash" x="760" y="404" width="210" height="64" rx="10"/>
+          <text class="t-muted" x="776" y="428">Hugging Face / 镜像</text>
+          <text class="s" x="776" y="447">唯一外网请求：下载 GGUF 模型</text>
+          <path class="e-new" d="M132,470 V518 H865 V470" marker-end="url(#v3m)"/>
+          <text class="lbl-main" x="500" y="510" text-anchor="middle">桌面应用 Range 断点续传 + SHA-256 校验（不携带任何翻译内容）</text>
+          <line class="e-new" x1="865" y1="404" x2="865" y2="332" marker-end="url(#v3m)"/>
+          <text class="lbl-main" x="873" y="374">校验后落盘</text>
+        </svg>
+      </div>
+      <figcaption>V3 延续 V2 的「单服务、三入口」拓扑与全部安全边界，核心变化是共享逻辑、服务、CLI 与桌面应用迁入 Rust 原生代码，插件经内嵌 Wasm 复用核心逻辑，发布包彻底移除 Node.js。</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>和 V2 相比的变化</h2>
+    <div class="tbl">
+      <table>
+        <thead><tr><th>方面</th><th>V2（Node + Swift）</th><th>V3（Rust 原生）</th></tr></thead>
+        <tbody>
+          <tr><td>共享翻译核心</td><td>TypeScript（<code>packages/core</code>）</td><td>Rust（<code>crates/core</code>），同时编译为原生库与 WebAssembly，用 ICU4X（<code>en-US</code>）保证缓存键与旧版完全兼容</td></tr>
+          <tr><td>本机服务 <code>aitd</code></td><td>Node 22 + <code>node:sqlite</code>（常驻 RSS 约 44.8 MiB）</td><td>Rust 原生二进制（<code>crates/aitd</code>，axum + tokio + rusqlite），仅依赖系统库，常驻 RSS 降至个位数 MiB</td></tr>
+          <tr><td>命令行 <code>ait</code></td><td>Node 22 运行 <code>ait.mjs</code></td><td>Rust 原生二进制（<code>crates/ait</code>），内置于 App <code>Contents/Helpers/ait</code>，保留原有参数、退出码与中断续跑行为</td></tr>
+          <tr><td>浏览器插件</td><td>纯 TypeScript 打包（未压缩约 168 KiB）</td><td>TypeScript 保留扩展 API / DOM / 界面层，术语、标记、语言检测与调度迁入内嵌 Wasm（<code>crates/extension-wasm</code>）；<code>extension_pages</code> CSP 增加 <code>wasm-unsafe-eval</code>，权限范围不变</td></tr>
+          <tr><td>桌面应用</td><td>SwiftUI + AppKit（<code>apps/desktop</code>）</td><td>Rust + <code>objc2</code> + AppKit（<code>apps/desktop-rust</code>），复用 <code>crates/core</code> 与旧版 <code>NSUserDefaults</code> 快捷键 JSON 格式；保留辅助功能取词、剪贴板完整恢复、本机语音、LaunchAgent 联动与自签名身份</td></tr>
+          <tr><td>Apple Silicon 发布包</td><td>自带 Node 22 + <code>aitd.mjs</code> + <code>ait.mjs</code> + <code>llama-server</code>（zip 约 47 MiB）</td><td>仅含原生 <code>AITranslate</code>、<code>aitd</code>、<code>ait</code> 与 <code>llama-server b11669</code>（zip 约 21 MiB），无 Node.js 与旧 JS 服务脚本</td></tr>
+          <tr><td>升级与回退</td><td>--</td><td>HTTP API 1、<code>cache.db</code>、<code>glossary.txt</code>、<code>settings.json</code>、<code>api-key</code> 与快捷键偏好均双向兼容，支持无缝升级与直接回退旧版</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>构建与包内结构</h2>
+    <p class="note">Apple Silicon 发布包由 <code>scripts/package-release-rust.sh</code> 构建，产出 <code>release/AI-Translate-&lt;版本&gt;-rust-macos-arm64.zip</code>，与旧版发布脚本并行保留直至正式切换。</p>
+    <div class="grid2">
+      <div><h3>包内二进制路径</h3><p>主程序位于 <code>Contents/MacOS/AITranslate</code>；本机服务与命令行位于 <code>Contents/Helpers/aitd</code> 与 <code>Contents/Helpers/ait</code>；模型引擎位于 <code>Contents/Helpers/llama/llama-server</code> 及同目录 <code>@rpath</code> 动态库。所有二进制均为 arm64，仅依赖系统框架与 <code>/usr/lib</code>。</p></div>
+      <div><h3>签名与许可</h3><p>沿用单独钥匙串中的 <code>AI Translate Local Signing</code> 自签名证书，按 <code>llama/*.dylib</code> → <code>llama-server</code> → <code>aitd</code> / <code>ait</code> → <code>AI Translate.app</code> 由内到外签名，保持 <code>com.listenergao.ai-translate.desktop</code> 标识以保留辅助功能授权。许可清单位于 <code>Contents/Resources/Licenses/</code>。</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>安全边界（保持不变）</h2>
+    <ul class="safe">
+      <li>翻译内容不出本机：所有入口强制校验服务地址为 <code>127.0.0.1</code> 或 <code>localhost</code>，不接入任何在线翻译 API。</li>
+      <li><code>aitd</code> 仅监听 <code>127.0.0.1</code>，除 <code>/health</code> 外均校验 Bearer 密钥，拒绝非本机 <code>Host</code> 与网页 <code>Origin</code>，不返回 CORS 头；日志只写元数据，不记录原文、译文与密钥。</li>
+      <li>插件权限保持 <code>storage</code>、<code>scripting</code> 与原有主机范围，Wasm 模块随脚本本地内嵌，禁止普通网页访问扩展文件。</li>
+      <li>桌面应用不写翻译日志与历史；仅在按下快捷键时取词并在模拟 <code>⌘C</code> 后完整恢复剪贴板；划词朗读仅使用系统本机语音（<code>AVSpeechSynthesizer</code>）。</li>
+    </ul>
+  </section>
+
+  <footer>
+    <p>相关文件</p>
+    <ul>
+      <li><code>docs/architecture-v1.html</code>：V1 定稿（只读）</li>
+      <li><code>docs/architecture-v2.html</code>：V2 当前正式版（Node + Swift）</li>
+      <li><code>goals/20261224-0437-10-rust-migration.md</code>：Goal 10 迁移清单、实测对比数据与验收记录</li>
+      <li><code>docs/development.md</code>：Rust 分支构建、测试与发布包说明</li>
+      <li><code>ROADMAP.md</code>：项目决策与阶段进度</li>
+    </ul>
+  </footer>
+</main>
+</body>
+</html>

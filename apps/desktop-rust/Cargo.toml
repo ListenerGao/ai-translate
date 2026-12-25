@@ -1,0 +1,49 @@
+[package]
+name = "ai-translate-desktop"
+version = "0.2.4"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "AITranslate"
+path = "src/main.rs"
+
+[dependencies]
+block2 = "0.6.2"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std", "block2", "objc2-core-foundation", "NSApplication", "NSPopUpButton", "NSButtonCell",
+    "NSPasteboardItem", "NSScrollView", "NSClipView", "NSTextView", "NSTextContainer",
+    "NSLayoutManager", "NSPanel", "NSSavePanel", "NSOpenPanel", "NSAlert", "NSCell",
+    "NSAppearance", "NSControl", "NSWindow", "NSView", "NSResponder", "NSTextField", "NSFont",
+    "NSColor", "NSGraphics", "NSImageRep", "NSBitmapImageRep", "NSStatusBar", "NSStatusItem",
+    "NSStatusBarButton", "NSMenu", "NSMenuItem", "NSButton", "NSPasteboard", "NSScreen",
+    "NSEvent", "NSText", "NSRunningApplication", "NSAttributedString", "NSDragging", "NSGraphicsContext",
+] }
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std", "NSArray", "NSBundle", "NSTimer", "NSUserDefaults", "NSNotification", "NSURL",
+    "NSRange", "NSString", "NSData", "NSDictionary", "NSGeometry", "NSObject", "NSEnumerator", "NSAttributedString",
+] }
+objc2-avf-audio = { version = "0.3.2", default-features = false, features = [
+    "std", "AVSpeechSynthesis",
+] }
+objc2-natural-language = { version = "0.3.2", default-features = false, features = [
+    "std", "NLLanguage", "NLLanguageRecognizer",
+] }
+objc2-application-services = { version = "0.3.2", default-features = false, features = [
+    "std", "HIServices", "AXUIElement", "AXError",
+] }
+objc2-core-foundation = "0.3.2"
+ait-core = { path = "../../crates/core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1.13"
+sha2 = "0.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tempfile = "3"
+libc = "0.2"
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation",
+] }

@@ -1,6 +1,8 @@
 // 扩展后台（service worker）：接收网页端的段落，排队后交给本机翻译服务 aitd，按段返回译文。
 // 缓存、术语表、模型都在 aitd；这里只按视口远近排队，同时最多发 4 段（等于模型的并行槽位）。
-import { AitdError, AitdTranslator, DEFAULT_MODEL_ID, Scheduler, TranslateError, getModelProfile, isAbortError, type Segment } from "@ai-translate/core";
+import { AitdError, AitdTranslator, DEFAULT_MODEL_ID, TranslateError, getModelProfile, isAbortError, type Segment } from "@ai-translate/core";
+import { Scheduler } from "./scheduler.ts";
+import { wasmReady } from "ait-wasm";
 import { migrateGlossary } from "../shared/aitd.ts";
 import { errorMessage } from "../shared/errors.ts";
 import {
@@ -22,7 +24,7 @@ chrome.storage.onChanged.addListener((_changes, area) => {
 const getSettings = () => (settingsMemo ??= loadSettings());
 
 // Chrome 对同一地址最多同时开 6 个连接：一次把几十段都发给 aitd 会在浏览器里排队、打乱视口优先级，所以只发轮到的
-const scheduler = new Scheduler(getModelProfile(DEFAULT_MODEL_ID).parallel);
+const scheduler = wasmReady ? new Scheduler<Outcome>(getModelProfile(DEFAULT_MODEL_ID).parallel) : null;
 
 // 插件里旧的术语表搬到 aitd（aitd 没启动就下次再搬）。旧版默认地址 8791 的迁移已去掉：
 // 8790 被占时桌面应用会把 aitd 换到 8791 等端口，主人填的 8791 不能再被改回 8790（2026-10-21）
@@ -44,6 +46,7 @@ const taskId = (tabId: number, segmentId: string) => `${tabId}:${segmentId}`;
 
 /** 翻译一段；原文语言默认自动检测，target 不传就用设置里的目标语言 */
 async function translateSegment(tabId: number, segment: Segment, priority: number, signal?: AbortSignal, target?: string, source = "auto"): Promise<Outcome> {
+  if (!scheduler) throw new TranslateError("server", "插件核心加载失败，请重新加载插件并刷新网页");
   const s = await getSettings();
   // 读设置期间可能已被撤销：这时任务还没进队列，撤销消息找不到它
   signal?.throwIfAborted();
@@ -94,7 +97,7 @@ chrome.runtime.onConnect.addListener((port) => {
 
   const cancel = (id: string) => {
     controllers.get(id)?.abort();
-    scheduler.cancel(taskId(tabId, id));
+    scheduler?.cancel(taskId(tabId, id));
   };
 
   port.onMessage.addListener((msg: PageToBackground) => {
@@ -106,7 +109,7 @@ chrome.runtime.onConnect.addListener((port) => {
         msg.ids.forEach(cancel);
         break;
       case "priority":
-        for (const u of msg.updates) scheduler.setPriority(taskId(tabId, u.id), u.priority);
+        for (const u of msg.updates) scheduler?.setPriority(taskId(tabId, u.id), u.priority);
         break;
     }
   });
@@ -116,12 +119,13 @@ chrome.runtime.onConnect.addListener((port) => {
     void chrome.runtime.lastError;
     open = false;
     for (const c of controllers.values()) c.abort();
-    scheduler.cancelWhere((id) => id.startsWith(`${tabId}:`));
+    scheduler?.cancelWhere((id) => id.startsWith(`${tabId}:`));
   });
 });
 
 /** 切换标签页的翻译状态，并更新图标角标。工具栏弹窗、快捷键、e2e 都走这里 */
 async function toggleTab(tabId: number): Promise<TabStatus | undefined> {
+  if (!scheduler) return { active: false, source: "auto", target: "zh", wasmFailed: true };
   try {
     const status: TabStatus = await chrome.tabs.sendMessage(tabId, { type: "toggle" } satisfies TabCommand);
     await setBadge(tabId, status.active);

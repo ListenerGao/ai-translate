@@ -14,6 +14,8 @@
 
 ## 已定决策
 
+- `rust` 分支按 [Goal 10](goals/20261224-0437-10-rust-migration.md) 推进。Cargo workspace 放在 `crates/`，Rust 服务和 CLI 用 `npm run aitd:rust`、`npm run ait:rust -- <参数>`，验证用 `npm run test:rust`、`npm run e2e:rust`。插件保留 TypeScript 接入层，Wasm 内嵌到脚本，主人已确认 `extension_pages` 的 `wasm-unsafe-eval`。Rust 桌面端在 `apps/desktop-rust`，用 `npm run desktop:rust:test`、`npm run desktop:rust:build` 验证和构建，Rust 原生发布包用 `npm run release:rust`（`scripts/package-release-rust.sh`，产出独立 zip，不含 Node.js）。正式切换待验收。
+
 - 模型：Index-Translate-2B（GGUF，`llama-server` 运行）。模型配置预留 9B 等其他模型，切换只改配置。
 - 架构以 `docs/architecture-v2.html` 为准：插件、命令行、桌面应用只连 `aitd`，`aitd` 管 `llama-server`、调度、缓存和术语表；翻译核心 `packages/core` 用 TypeScript，`aitd`、`ait` 用 Node 22 运行（不用 Bun，主人 2026-10-19 定）；桌面应用用 Swift 原生（SwiftUI + AppKit，不用 Tauri，主人 2026-10-20 定），Markdown、SRT 的拆分重组交给 aitd 的 `/api/translate-document`，和命令行共用 core 的代码。
 - 开发环境：Node 22（`.nvmrc`）+ npm workspaces；开发依赖只有 `typescript`、`esbuild`、`@playwright/test`、`@types/chrome`、`@types/node`（aitd 类型检查用），单测用 Node 内置测试器。桌面应用用 Swift Package，只用系统框架，不用第三方 Swift 包。发布包（`scripts/package-release.sh`）把构建机 nvm 里的 Node 22 和 llama.cpp 官方 macOS arm64 发布包（固定版本、校验 sha256）放进 App，App 打开时自己带起 aitd，不算新增依赖（主人 2026-10-21 定）。新增依赖先说明理由。
@@ -58,5 +60,5 @@ goals/              Goal 施工清单
 - 项目说明与使用（面向普通用户）：`README.md`；README 配图在 `docs/images/`
 - 技术说明（从源码安装、功能细节、命令行、aitd 配置、开发与打包）：`docs/development.md`
 - 进度、待办、阻塞与决策：`ROADMAP.md`
-- 架构：`docs/architecture-v2.html`（当前）；`docs/architecture-v1.html`（第一版，只读）
+- 架构：`docs/architecture-v2.html`（当前正式版）；`docs/architecture-v3.html`（Rust 原生版候选）；`docs/architecture-v1.html`（第一版，只读）
 - 施工清单：`goals/`

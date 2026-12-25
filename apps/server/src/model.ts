@@ -60,7 +60,7 @@ export class ExternalModel implements ModelBackend {
   async status(): Promise<ModelStatus> {
     const model = this.profile.id;
     try {
-      const res = await fetch(`${this.#endpoint}/health`, { signal: AbortSignal.timeout(1000) });
+      const res = await fetch(`${this.#endpoint}/health`, { signal: AbortSignal.timeout(1000), redirect: "error" });
       return res.ok ? { state: "ready", model } : { state: "error", model, detail: `模型服务返回 HTTP ${res.status}` };
     } catch {
       return { state: "error", model, detail: "连不上模型服务" };

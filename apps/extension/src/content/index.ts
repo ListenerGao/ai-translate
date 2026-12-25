@@ -6,6 +6,7 @@ import { AutoOpener } from "./auto.ts";
 import { detectPage } from "./detect.ts";
 import { SelectionTranslator } from "./selection.ts";
 import { PageSession } from "./session.ts";
+import { wasmReady } from "ait-wasm";
 
 declare global {
   interface Window {
@@ -48,11 +49,17 @@ function retire(): void {
 
 document.addEventListener(RETIRE_EVENT, onRetireEvent);
 window.__aitRetire = retire;
-void selection.init();
-auto.start();
+if (wasmReady) {
+  void selection.init();
+  auto.start();
+}
 
 chrome.runtime.onMessage.addListener((msg: TabCommand, _sender, sendResponse: (status: TabStatus) => void) => {
   if (retired) return false;
+  if (!wasmReady) {
+    sendResponse({ active: false, source: "auto", target: "zh", wasmFailed: true });
+    return false;
+  }
   const reply = () => void loadSettings().then((s) => sendResponse({ active: session.active, source: session.source, target: session.targetFor(s) }));
   if (msg.type === "status") {
     reply();

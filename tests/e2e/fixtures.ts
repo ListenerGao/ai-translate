@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { startAitd, type Aitd } from "../../apps/server/src/app.ts";
+import { startAitd } from "../../apps/server/src/app.ts";
+import { rustAitd, startRustAitd } from "../rust-aitd.ts";
 import { ExternalModel } from "../../apps/server/src/model.ts";
 import { startMockServer, type MockServer } from "../mock-server.ts";
 import { startStaticServer } from "../static-server.ts";
@@ -13,8 +14,8 @@ const fixturesPath = fileURLToPath(new URL("../fixtures", import.meta.url));
 
 /** 插件连 aitd 的密钥 */
 export const API_KEY = "e2e-key";
-/** aitd 连模拟模型服务的密钥：和插件的不同，插件拿着的密钥连不上模型服务 */
-export const MODEL_KEY = "e2e-model-key";
+/** 外接模拟模型时 Rust 进程使用同一份测试密钥，内置模型单独生成一次性密钥。 */
+export const MODEL_KEY = rustAitd ? API_KEY : "e2e-model-key";
 
 /** 测试里的 aitd：可以停掉再在同一端口启动，测「服务没启动」 */
 export interface AitdHandle {
@@ -46,9 +47,13 @@ interface Fixtures {
 export const test = base.extend<Fixtures>({
   bfcache: [false, { option: true }],
   context: async ({ bfcache }, use) => {
+    const executablePath = process.env.AIT_TEST_BROWSER;
     const context = await chromium.launchPersistentContext("", {
-      channel: "chromium",
-      args: [`--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`],
+      ...(executablePath ? { executablePath, headless: false } : { channel: "chromium" }),
+      args: [
+        ...(executablePath && process.env.AIT_TEST_HEADLESS === "1" ? ["--headless=new"] : []),
+        `--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`,
+      ],
       ...(bfcache ? { ignoreDefaultArgs: ["--disable-back-forward-cache"] } : {}),
     });
     await use(context);
@@ -72,7 +77,10 @@ export const test = base.extend<Fixtures>({
   aitd: async ({ background, llama }, use) => {
     const home = mkdtempSync(join(tmpdir(), "ait-e2e-"));
     const options = { apiKey: API_KEY, home, model: new ExternalModel({ endpoint: llama.url, apiKey: MODEL_KEY }), version: "e2e" };
-    let server: Aitd | null = await startAitd({ ...options, port: 0 });
+    const start = (port: number) => rustAitd
+      ? startRustAitd({ port, key: API_KEY, home, modelUrl: llama.url })
+      : startAitd({ ...options, port });
+    let server: Awaited<ReturnType<typeof start>> | null = await start(0);
     const port = server.port;
     const handle: AitdHandle = {
       url: server.url,
@@ -83,7 +91,7 @@ export const test = base.extend<Fixtures>({
         server = null;
       },
       start: async () => {
-        server ??= await startAitd({ ...options, port });
+        server ??= await start(port);
       },
     };
     await background.evaluate((s) => chrome.storage.local.set(s), { endpoint: server.url, apiKey: API_KEY });
