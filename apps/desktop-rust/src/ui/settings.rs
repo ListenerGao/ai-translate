@@ -225,7 +225,7 @@ impl Settings {
 
         let ver_foot = label_styled(
             &sbv,
-            "AI Translate · 0.2.4",
+            concat!("AI Translate · ", env!("CARGO_PKG_VERSION")),
             rect(12., 16., sidebar_w - 24., 16.),
             11.,
             unsafe { NSFontWeightRegular },
@@ -320,14 +320,14 @@ impl Settings {
         );
         wrapping_label(
             &v1,
-            "翻译窗口与划词默认使用该语言，窗口内临时切换不改这里",
+            "选「自动翻译」时中英自动互译；窗口内临时切换不改这里",
             rect(18., 12., 360., 28.),
             12.,
             &NSColor::secondaryLabelColor(),
         );
         let (_, language_popup) =
             pill_language_popup(&v1, c, TARGET, rect(cw - 122., 25., 104., 28.), false);
-        language_popup.selectItemAtIndex(language - 1);
+        language_popup.selectItemAtIndex(language);
 
         group_label(general, "启动", 374., cw);
         let c2 = section_card(general, 294., cw, 72.);
@@ -648,7 +648,7 @@ impl Settings {
         );
         let service_version = label_styled(
             &svv,
-            "aitd 0.2.4",
+            concat!("aitd ", env!("CARGO_PKG_VERSION")),
             rect(180., 98., cw - 198., 19.),
             13.5,
             unsafe { NSFontWeightRegular },
@@ -1393,7 +1393,9 @@ impl Settings {
         } else {
             format!("Index-Translate-2B · {quant}")
         }));
-        let ver = status["version"].as_str().unwrap_or("0.2.4");
+        let ver = status["version"]
+            .as_str()
+            .unwrap_or(env!("CARGO_PKG_VERSION"));
         self.service_version
             .setStringValue(&s(&format!("aitd {ver}")));
         let entries = status["cache"]["entries"].as_u64().unwrap_or(0);
@@ -1479,7 +1481,7 @@ impl Settings {
         }
         self.address.setStringValue(&s("http://127.0.0.1:8790"));
         self.update_service_status(&json!({
-            "version": "0.2.4",
+            "version": env!("CARGO_PKG_VERSION"),
             "model": {"state": "ready", "quant": "Q8_0"},
             "queue": {"pending": 0, "active": 0},
             "cache": {"entries": 6116}
@@ -2091,9 +2093,10 @@ pub fn build_about_content(parent: &NSView, width: f64, height: f64) {
         Some(&card_border_color()),
         1.,
     );
+    let version_text = app_version_text();
     let iv = info_card.contentView().unwrap();
     for (i, (k, v)) in [
-        ("版本", "V0.2.4 (Build 9)"),
+        ("版本", version_text.as_str()),
         ("模型引擎", "Index-Translate-2B · llama.cpp"),
         ("运行方式", "Rust 原生 · Apple Silicon 离线"),
     ]
@@ -2134,4 +2137,17 @@ pub fn build_about_content(parent: &NSView, width: f64, height: f64) {
     );
     credit.setAlignment(NSTextAlignment::Center);
     credit.setSelectable(true);
+}
+
+fn app_version_text() -> String {
+    let info = objc2_foundation::NSBundle::mainBundle().infoDictionary();
+    let read = |key: &str| -> Option<String> {
+        let dict = info.as_ref()?;
+        let obj = dict.objectForKey(&s(key))?;
+        obj.downcast::<NSString>().ok().map(|v| v.to_string())
+    };
+    let ver =
+        read("CFBundleShortVersionString").unwrap_or_else(|| env!("CARGO_PKG_VERSION").into());
+    let build = read("CFBundleVersion").unwrap_or_else(|| "10".into());
+    format!("V{ver} (Build {build})")
 }

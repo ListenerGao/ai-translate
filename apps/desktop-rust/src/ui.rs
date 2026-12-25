@@ -339,7 +339,7 @@ impl Ui {
         let target = defaults
             .as_ref()
             .and_then(|d| d.stringForKey(&s("target")))
-            .map_or(1, |value| data::language_index(&value.to_string()).max(1));
+            .map_or(0, |value| data::language_index(&value.to_string()));
         let main = Pane::new(c, false, target);
         let settings = settings::Settings::new(c, defaults.as_deref(), target);
         let mut hotkeys = defaults.as_ref().map(|_| system::Hotkeys::new());
@@ -462,8 +462,8 @@ impl Ui {
         }
         // 目标语言只有设置页改动才写回默认值（对齐 2026-11-09 决策）；翻译窗口内切换仅临时生效
         if tag == settings::TARGET {
-            let index = self.settings.language.indexOfSelectedItem() + 1;
-            self.main.target.selectItemAtIndex(index - 1);
+            let index = self.settings.language.indexOfSelectedItem();
+            self.main.target.selectItemAtIndex(index);
             if let Some(d) = &self.defaults {
                 unsafe {
                     d.setObject_forKey(Some(&s(data::language(index))), &s("target"));

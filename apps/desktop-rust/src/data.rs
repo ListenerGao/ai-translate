@@ -18,10 +18,53 @@ pub const LANGUAGES: [(&str, &str); 8] = [
 ];
 
 pub fn language(index: isize) -> &'static str {
-    LANGUAGES.get(index as usize).map_or("zh", |v| v.0)
+    LANGUAGES.get(index as usize).map_or("auto", |v| v.0)
 }
 pub fn language_index(code: &str) -> isize {
-    LANGUAGES.iter().position(|v| v.0 == code).unwrap_or(1) as isize
+    LANGUAGES.iter().position(|v| v.0 == code).unwrap_or(0) as isize
+}
+pub fn language_name(code: &str) -> &'static str {
+    LANGUAGES
+        .iter()
+        .find(|v| v.0 == code)
+        .map_or("简体中文", |v| v.1)
+}
+
+/// 当目标语言为 `auto` 时根据原文自动决定目标语言：中文译为英语，英文及其他语种译为简体中文。
+pub fn resolve_target(source: &str, target: &str, text: &str) -> &'static str {
+    if target != "auto" {
+        return LANGUAGES
+            .iter()
+            .find(|v| v.0 == target)
+            .map_or("zh", |v| v.0);
+    }
+    if source == "zh" {
+        return "en";
+    }
+    if source != "auto" {
+        return "zh";
+    }
+    let mut kana_or_hangul = 0usize;
+    let mut cjk = 0usize;
+    let mut latin = 0usize;
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if matches!(cp, 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xAC00..=0xD7AF | 0x1100..=0x11FF) {
+            kana_or_hangul += 1;
+        } else if matches!(cp, 0x4E00..=0x9FFF | 0x3400..=0x4DBF) {
+            cjk += 1;
+        } else if ch.is_ascii_alphabetic() || matches!(cp, 0x00C0..=0x024F) {
+            latin += 1;
+        }
+    }
+    if kana_or_hangul > 0 {
+        return "zh";
+    }
+    if cjk > 0 && (latin == 0 || cjk * 3 >= latin) {
+        "en"
+    } else {
+        "zh"
+    }
 }
 
 static BREAK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n[\s\u{feff}]*\n").unwrap());
@@ -255,5 +298,32 @@ mod tests {
         save_text(&file, "old", false).unwrap();
         assert!(save_text(&file, "new", false).is_err());
         assert_eq!(std::fs::read_to_string(file).unwrap(), "old");
+    }
+    #[test]
+    fn resolve_auto_target_languages() {
+        // 英文 -> 简体中文；中文 -> 英语
+        assert_eq!(resolve_target("auto", "auto", "Hello world!"), "zh");
+        assert_eq!(resolve_target("auto", "auto", "你好，世界！"), "en");
+        // 中英混排：中文为主译为英语，英文为主译为中文
+        assert_eq!(resolve_target("auto", "auto", "用 Rust 写桌面应用"), "en");
+        assert_eq!(
+            resolve_target("auto", "auto", "用 Claude Code 写文章"),
+            "en"
+        );
+        assert_eq!(
+            resolve_target("auto", "auto", "The character 中 means middle in English."),
+            "zh"
+        );
+        // 日语/韩语含假名或谚文 -> 简体中文
+        assert_eq!(resolve_target("auto", "auto", "日本語のテキストです"), "zh");
+        assert_eq!(resolve_target("auto", "auto", "한국어 텍스트입니다"), "zh");
+        // 显式指定源语言或目标语言时尊重用户选择
+        assert_eq!(resolve_target("zh", "auto", "Hello"), "en");
+        assert_eq!(resolve_target("en", "auto", "你好"), "zh");
+        assert_eq!(resolve_target("auto", "ja", "你好"), "ja");
+        assert_eq!(resolve_target("auto", "zh", "你好"), "zh");
+        assert_eq!(language(0), "auto");
+        assert_eq!(language_index("auto"), 0);
+        assert_eq!(language_name("en"), "英语");
     }
 }

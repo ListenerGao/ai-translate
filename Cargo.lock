@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "ai-translate-desktop"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "ait-core",
  "block2",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "ait"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "ait-core",
  "regex",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "aitd"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "ait-core",
  "axum",

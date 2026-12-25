@@ -44,6 +44,7 @@ pub struct Pane {
     // 翻译状态
     job: Job,
     translation: data::Translation,
+    resolved_target: &'static str,
     previous: String,
     pending: Option<Instant>,
     scroll: (f64, f64),
@@ -235,7 +236,7 @@ impl Pane {
         let progress = label_styled(
             &rv,
             "",
-            rect(card_w - 170., card_h - 27., 126., 16.),
+            rect(card_w - 234., card_h - 27., 190., 16.),
             11.,
             unsafe { NSFontWeightRegular },
             &NSColor::tertiaryLabelColor(),
@@ -331,7 +332,7 @@ impl Pane {
         empty_lbl.setAlignment(NSTextAlignment::Center);
         rv.addSubview(&empty_hint);
 
-        target.selectItemAtIndex(language - 1);
+        target.selectItemAtIndex(language);
         Self {
             window,
             input,
@@ -354,6 +355,7 @@ impl Pane {
             copied_until: None,
             job: Job::default(),
             translation: Default::default(),
+            resolved_target: "zh",
             previous: String::new(),
             pending: None,
             scroll: (0., 0.),
@@ -503,14 +505,14 @@ impl Pane {
         let progress = label_styled(
             &root,
             "Esc 关闭",
-            rect(width - 134., 12., 120., 16.),
+            rect(width - 206., 12., 192., 16.),
             11.,
             unsafe { NSFontWeightRegular },
             &NSColor::tertiaryLabelColor(),
         );
         progress.setAlignment(NSTextAlignment::Right);
 
-        target.selectItemAtIndex(language - 1);
+        target.selectItemAtIndex(language);
         Self {
             window,
             input,
@@ -533,6 +535,7 @@ impl Pane {
             copied_until: None,
             job: Job::default(),
             translation: Default::default(),
+            resolved_target: "zh",
             previous: String::new(),
             pending: None,
             scroll: (0., 0.),
@@ -548,7 +551,7 @@ impl Pane {
         let source = self.source.as_ref().map_or(0, |v| v.indexOfSelectedItem());
         (
             data::language(source),
-            data::language(self.target.indexOfSelectedItem() + 1),
+            data::language(self.target.indexOfSelectedItem()),
         )
     }
 
@@ -572,7 +575,8 @@ impl Pane {
             let can_swap = self
                 .source
                 .as_ref()
-                .is_some_and(|s| s.indexOfSelectedItem() > 0);
+                .is_some_and(|s| s.indexOfSelectedItem() > 0)
+                && self.target.indexOfSelectedItem() > 0;
             swap.setEnabled(can_swap);
             let tint = if can_swap {
                 NSColor::secondaryLabelColor()
@@ -633,9 +637,18 @@ impl Pane {
             return;
         }
         self.set_error(None, None);
-        let _ = self.translation.begin(text, "auto", "zh");
+        let (source, target) = self.languages();
+        let resolved = data::resolve_target(source, target, text);
+        self.resolved_target = resolved;
+        let _ = self.translation.begin(text, source, resolved);
         for i in 0..self.translation.original.len() {
-            let value = if i % 2 == 0 {
+            let value = if resolved == "en" {
+                if i % 2 == 0 {
+                    "A small step forward."
+                } else {
+                    "The first light of morning fell across the river."
+                }
+            } else if i % 2 == 0 {
                 "向前迈了一小步。"
             } else {
                 "清晨的第一缕阳光洒在河面上。"
@@ -703,13 +716,14 @@ impl Pane {
                 let Some(source) = &self.source else {
                     return;
                 };
-                let index = source.indexOfSelectedItem();
-                if index == 0 {
-                    self.message("请先选定原文语言");
+                let source_index = source.indexOfSelectedItem();
+                let target_index = self.target.indexOfSelectedItem();
+                if source_index == 0 || target_index == 0 {
+                    self.message("请先选定具体的原文和目标语言");
                     return;
                 }
-                source.selectItemAtIndex(self.target.indexOfSelectedItem() + 1);
-                self.target.selectItemAtIndex(index - 1);
+                source.selectItemAtIndex(target_index);
+                self.target.selectItemAtIndex(source_index);
                 if self.copy.isEnabled() {
                     self.input.set(&self.translation.output(false));
                 }
@@ -748,7 +762,9 @@ impl Pane {
 
     fn begin(&mut self, rt: &Runtime, host: Option<&Host>) {
         let (source, target) = self.languages();
-        let segments = match self.translation.begin(&self.previous, source, target) {
+        let resolved = data::resolve_target(source, target, &self.previous);
+        self.resolved_target = resolved;
+        let segments = match self.translation.begin(&self.previous, source, resolved) {
             Ok(value) => value,
             Err(e) => {
                 self.set_error(Some("无法翻译"), Some(&e));
@@ -770,7 +786,7 @@ impl Pane {
         };
         let client = host.client.clone();
         self.job.start(rt, |tx| async move {
-            client.translate(segments, source, target, tx).await?;
+            client.translate(segments, source, resolved, tx).await?;
             Ok(Event::Finished)
         });
         self.render(false);
@@ -783,20 +799,25 @@ impl Pane {
         self.output.set(&self.translation.output(true));
         self.output.scroll_to(old);
         self.copy.setEnabled(finished && done > 0);
+        let auto_prefix = if self.languages().1 == "auto" {
+            format!("译为{} · ", data::language_name(self.resolved_target))
+        } else {
+            String::new()
+        };
         if self.source.is_none() {
-            self.message(if finished {
-                "Esc 关闭"
+            self.message(&if finished {
+                format!("{auto_prefix}Esc 关闭")
             } else {
-                "翻译中…"
+                format!("{auto_prefix}翻译中…")
             });
         } else if finished {
             self.message(&if done == total {
-                format!("{total} 段")
+                format!("{auto_prefix}{total} 段")
             } else {
-                format!("{} 段失败，可重试", total - done)
+                format!("{auto_prefix}{} 段失败，可重试", total - done)
             });
         } else {
-            self.message(&format!("{done}/{total}"));
+            self.message(&format!("{auto_prefix}{done}/{total}"));
         }
         self.anchors = Default::default();
         self.ranges = Default::default();
@@ -1133,20 +1154,25 @@ impl FilePane {
             return false;
         }
         self.reset();
-        self.languages = languages;
         self.title
             .setStringValue(&s(&path.file_name().unwrap_or_default().to_string_lossy()));
-        let target_name = data::LANGUAGES[data::language_index(languages.1) as usize].1;
         self.doc = match data::Document::read(&path) {
             Ok(doc) => {
+                let resolved = data::resolve_target(languages.0, languages.1, &doc.text);
+                self.languages = (languages.0, resolved);
+                let target_name = data::language_name(resolved);
                 let kind = if doc.format == "srt" {
                     "SRT 字幕"
                 } else {
                     "Markdown"
                 };
-                self.subtitle
-                    .setStringValue(&s(&format!("{kind} · 翻译成{target_name}")));
-                let out = doc.output(languages.1);
+                let label = if languages.1 == "auto" {
+                    format!("{kind} · 自动译为{target_name}")
+                } else {
+                    format!("{kind} · 翻译成{target_name}")
+                };
+                self.subtitle.setStringValue(&s(&label));
+                let out = doc.output(resolved);
                 self.progress.setStringValue(&s(&format!(
                     "建议输出到 {}\n点击「开始翻译」处理文档。",
                     out.file_name().unwrap_or_default().to_string_lossy()
@@ -1154,6 +1180,14 @@ impl FilePane {
                 Some(doc)
             }
             Err(e) => {
+                self.languages = (
+                    languages.0,
+                    if languages.1 == "auto" {
+                        "zh"
+                    } else {
+                        languages.1
+                    },
+                );
                 self.subtitle.setStringValue(&s("不支持的文件格式"));
                 set_soft_button_enabled(&self.translate, false);
                 self.progress.setStringValue(&s(&e));

@@ -765,8 +765,15 @@ pub fn pill_language_popup(
         pop.setAction(Some(sel!(action:)));
     }
     pop.setTag(tag);
-    for (_, title) in data::LANGUAGES.iter().skip(usize::from(!source)) {
-        pop.addItemWithTitle(&s(title));
+    if source {
+        for (_, title) in data::LANGUAGES.iter() {
+            pop.addItemWithTitle(&s(title));
+        }
+    } else {
+        pop.addItemWithTitle(&s("自动翻译"));
+        for (_, title) in data::LANGUAGES.iter().skip(1) {
+            pop.addItemWithTitle(&s(title));
+        }
     }
     inner.addSubview(&pop);
     (pill, pop)
