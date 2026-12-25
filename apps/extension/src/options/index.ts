@@ -2,7 +2,6 @@
 // 术语表不在这里编辑（主人 2026-10-22 定）：插件、命令行和桌面应用共用 aitd 里的一份，在桌面应用里编辑；这里只放提示。
 import { AITD_API, AitdError, AitdTranslator, TranslateError, aitdHealth, checkLocalEndpoint } from "@ai-translate/core";
 import { migrateGlossary } from "../shared/aitd.ts";
-import { wasmReady } from "ait-wasm";
 import { errorMessage } from "../shared/errors.ts";
 import { loadSettings, saveSettings, type DisplayMode, type Settings } from "../shared/settings.ts";
 
@@ -60,7 +59,6 @@ async function init(): Promise<void> {
   autoTranslate.checked = current.autoTranslate;
   selectionEnabled.checked = current.selectionEnabled;
   checkEndpoint();
-  if (!wasmReady) setStatus("插件核心加载失败，请重新加载插件并刷新网页", "error");
   // 插件早期版本存在自己这里的术语表：连得上 aitd 时搬过去
   await migrateGlossary();
 }

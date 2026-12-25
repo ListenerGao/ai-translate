@@ -23,7 +23,7 @@ pub enum Event {
     File(String, Vec<usize>),
     Finished,
     Failed(String),
-    Status(String),
+    Status(Value),
     Glossary(String),
     Saved,
     Models(Value),
@@ -159,8 +159,11 @@ impl Aitd {
         Ok(())
     }
 
-    pub async fn status(&self) -> Result<String, String> {
-        let status = self.call(reqwest::Method::GET, "/api/status", None).await?;
+    pub async fn status(&self) -> Result<Value, String> {
+        self.call(reqwest::Method::GET, "/api/status", None).await
+    }
+
+    pub fn format_status(status: &Value) -> String {
         let model = &status["model"];
         let state = match model["state"].as_str() {
             Some("ready") => "运行中",
@@ -170,7 +173,11 @@ impl Aitd {
         };
         let quant = model["quant"].as_str().unwrap_or_default();
         let detail = model["detail"].as_str().unwrap_or_default();
-        Ok(format!("Index-Translate-2B {quant} · {state}    {detail}"))
+        if detail.is_empty() {
+            format!("Index-Translate-2B {quant} · {state}")
+        } else {
+            format!("Index-Translate-2B {quant} · {state}  {detail}")
+        }
     }
 
     pub async fn translate(

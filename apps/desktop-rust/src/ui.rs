@@ -4,7 +4,7 @@ mod settings;
 mod translation;
 mod widgets;
 use crate::{
-    client::Event,
+    client::{Aitd, Event},
     data,
     runtime::{self, Host},
     system,
@@ -156,6 +156,7 @@ const ABOUT: isize = 4;
 const QUIT: isize = 5;
 const GUIDE: isize = 6;
 const CLOSE: isize = 7;
+const GUIDE_CLOSE: isize = 8;
 
 struct Ui {
     app: Retained<NSApplication>,
@@ -168,7 +169,6 @@ struct Ui {
     defaults: Option<Retained<NSUserDefaults>>,
     hotkeys: Option<system::Hotkeys>,
     speaker: Option<system::Speaker>,
-    status: Retained<NSTextField>,
     menu_status: Option<Retained<NSMenuItem>>,
     status_job: Job,
     monitors: Vec<Retained<AnyObject>>,
@@ -182,45 +182,89 @@ fn show(window: &NSWindow) {
     NSApplication::sharedApplication(window.mtm()).activate();
 }
 
-fn info(c: &Controller, guide: bool) -> Retained<NSWindow> {
-    let title = if guide {
-        "欢迎使用 AI Translate"
-    } else {
-        "关于 AI Translate"
-    };
-    let window = window(c.mtm(), title, 470., 248., false);
+/// 关于独立窗口（300×292，对齐 AboutWindow.swift）
+fn about_window(c: &Controller) -> Retained<NSWindow> {
+    let window = window_unified(c.mtm(), "关于 AI Translate", 300., 292., false, true);
     let view = window.contentView().unwrap();
-    label(&view, title, rect(24., 189., 420., 36.), 22.);
-    let lines = if guide {
-        [
-            "先在「设置 → 模型」中下载 Index-Translate-2B。",
-            "在翻译窗口输入文字，或选择 Markdown 和 SRT 文件。",
-            "在其他应用选中文字，按 ⌥D 翻译。首次使用需授权辅助功能。",
-        ]
-    } else {
-        [
-            "AI Translate  ·  0.2.4",
-            "在本机使用 Index-Translate-2B 翻译文字和文件。",
-            "翻译内容只在本机处理。",
-        ]
-    };
-    for (i, line) in lines.iter().enumerate() {
-        label(
-            &view,
-            line,
-            rect(24., 149. - 30. * i as f64, 430., 22.),
-            13.,
-        );
-    }
-    if guide {
-        button(
-            &view,
-            c,
-            "选择模型",
-            settings::MODELS,
-            rect(302., 18., 140., 34.),
-        );
-    }
+    settings::build_about_content(&view, 300., 292.);
+    window
+}
+
+/// 新手引导窗口（480×360，对齐 docs/images/desktop-onboarding.png）
+fn guide_window(c: &Controller) -> Retained<NSWindow> {
+    let (w, h) = (480., 360.);
+    let window = window_unified(c.mtm(), "欢迎使用 AI Translate", w, h, false, true);
+    let view = window.contentView().unwrap();
+    let mtm = c.mtm();
+
+    // 顶部品牌图标 + 标题 + 副标题
+    let icon_img = app_icon_image(mtm);
+    let icon = NSImageView::initWithFrame(mtm.alloc(), rect(24., h - 98., 56., 56.));
+    icon.setImage(Some(&icon_img));
+    icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+    view.addSubview(&icon);
+
+    label_styled(
+        &view,
+        "下载翻译模型",
+        rect(94., h - 68., 350., 24.),
+        18.,
+        unsafe { NSFontWeightSemibold },
+        &NSColor::labelColor(),
+    );
+    label_styled(
+        &view,
+        "本地模型离线翻译，内容不出本机",
+        rect(94., h - 90., 350., 18.),
+        12.,
+        unsafe { NSFontWeightRegular },
+        &NSColor::secondaryLabelColor(),
+    );
+
+    // 两段说明正文
+    wrapping_label(
+        &view,
+        "第一次用要先下载一个模型：Index-Translate-2B 的 Q4_K_M 版本，约 1.31 GB。盲评和更大的 Q8_0 打平，翻得更快；以后可以在「设置 → 模型」里换。",
+        rect(24., h - 184., w - 48., 66.),
+        13.,
+        &NSColor::labelColor(),
+    );
+    wrapping_label(
+        &view,
+        "下载走系统的网络设置（系统代理自动生效），下完校验文件；访问不了 Hugging Face 时，到「设置 → 模型」换镜像地址。",
+        rect(24., h - 238., w - 48., 44.),
+        12.,
+        &NSColor::secondaryLabelColor(),
+    );
+
+    // 底部操作行：左下蓝字链接 + 右下「稍后」「下载」
+    plain_button(
+        &view,
+        c,
+        "在「设置 → 模型」里选别的版本",
+        settings::MODELS,
+        rect(24., 24., 210., 22.),
+        12.,
+        unsafe { NSFontWeightRegular },
+        &brand_color(),
+        NSTextAlignment::Left,
+    );
+    soft_button(
+        &view,
+        c,
+        "稍后",
+        GUIDE_CLOSE,
+        rect(w - 178., 22., 70., 28.),
+        false,
+    );
+    soft_button(
+        &view,
+        c,
+        "下载",
+        settings::MODELS,
+        rect(w - 98., 22., 74., 28.),
+        true,
+    );
     window
 }
 
@@ -228,23 +272,31 @@ fn menus(c: &Controller, app: &NSApplication) -> (Retained<NSStatusItem>, Retain
     let mtm = c.mtm();
     let bar = NSStatusBar::systemStatusBar();
     let item = bar.statusItemWithLength(-1.);
-    item.button(mtm).unwrap().setTitle(&s("译"));
-    let menu = NSMenu::new(mtm);
-    for (title, tag, key) in [
-        ("打开翻译窗口", SHOW, ""),
-        ("翻译文件…", FILE, ""),
-        ("设置…", SETTINGS, ","),
-        ("使用指南", GUIDE, ""),
-        ("关于 AI Translate", ABOUT, ""),
-        ("退出 AI Translate", QUIT, "q"),
-    ] {
-        menu_item(&menu, c, title, tag, key);
+    if let Some(btn) = item.button(mtm) {
+        btn.setImage(Some(&translate_status_icon()));
     }
+    let menu = NSMenu::new(mtm);
     let service = unsafe {
         menu.addItemWithTitle_action_keyEquivalent(&s("正在连接本机服务…"), None, &s(""))
     };
     service.setEnabled(false);
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    for (title, tag, key) in [("打开翻译窗口", SHOW, ""), ("翻译文件…", FILE, "")] {
+        menu_item(&menu, c, title, tag, key);
+    }
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    for (title, tag, key) in [
+        ("设置…", SETTINGS, ","),
+        ("重启翻译服务", settings::RESTART, ""),
+        ("使用指南", GUIDE, ""),
+        ("关于 AI Translate", ABOUT, ""),
+    ] {
+        menu_item(&menu, c, title, tag, key);
+    }
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    menu_item(&menu, c, "退出 AI Translate", QUIT, "q");
     item.setMenu(Some(&menu));
+
     let main = NSMenu::new(mtm);
     let root =
         unsafe { main.addItemWithTitle_action_keyEquivalent(&s("AI Translate"), None, &s("")) };
@@ -281,13 +333,6 @@ impl Ui {
             .and_then(|d| d.stringForKey(&s("target")))
             .map_or(1, |value| data::language_index(&value.to_string()).max(1));
         let main = Pane::new(c, false, target);
-        let status = label(
-            &main.window.contentView().unwrap(),
-            "",
-            rect(20., 12., 670., 22.),
-            12.,
-        );
-        status.setTextColor(Some(&NSColor::secondaryLabelColor()));
         let settings = settings::Settings::new(c, defaults.as_deref(), target);
         let mut hotkeys = defaults.as_ref().map(|_| system::Hotkeys::new());
         if let (Some(keys), Some(d)) = (&mut hotkeys, &defaults) {
@@ -300,12 +345,11 @@ impl Ui {
             card: Pane::new(c, true, target),
             file: translation::FilePane::new(c, defaults.as_deref()),
             settings,
-            about: info(c, false),
-            guide: info(c, true),
+            about: about_window(c),
+            guide: guide_window(c),
             defaults,
             hotkeys,
             speaker: None,
-            status,
             menu_status: None,
             status_job: Job::default(),
             next_status: Instant::now(),
@@ -340,13 +384,12 @@ impl Ui {
                 self.host = Some(host);
                 self.next_status = Instant::now();
             }
-            Err(error) => self.set_status(&error),
+            Err(error) => self.set_error_status(&error),
         }
     }
 
-    fn set_status(&self, text: &str) {
-        self.status.setStringValue(&s(text));
-        self.settings.service_status.setStringValue(&s(text));
+    fn set_error_status(&self, text: &str) {
+        self.settings.set_service_error(text);
         if let Some(item) = &self.menu_status {
             item.setTitle(&s(text));
         }
@@ -368,12 +411,26 @@ impl Ui {
                 .show(&self.rt, self.host.as_ref(), settings::GENERAL),
             ABOUT => show(&self.about),
             GUIDE => show(&self.guide),
+            GUIDE_CLOSE => self.guide.close(),
             CLOSE => {
                 if let Some(w) = self.app.keyWindow() {
                     w.close();
                 }
             }
             settings::RESTART => self.restart(),
+            settings::REFRESH_SERVICE => {
+                self.next_status = Instant::now();
+            }
+            settings::MODELS if self.guide.isVisible() => {
+                self.guide.close();
+                self.settings
+                    .show(&self.rt, self.host.as_ref(), settings::MODELS);
+            }
+            58 | 59 => {
+                if let (Some(keys), Some(defaults)) = (&mut self.hotkeys, &self.defaults) {
+                    self.settings.handle_reset(tag, keys, defaults);
+                }
+            }
             settings::GENERAL..=settings::LAST => {
                 self.settings
                     .action(tag, &self.rt, self.host.as_ref(), self.defaults.as_deref())
@@ -394,31 +451,22 @@ impl Ui {
             }
             _ => self.main.action(tag),
         }
+        // 目标语言只有设置页改动才写回默认值（对齐 2026-11-09 决策）；翻译窗口内切换仅临时生效
         if tag == settings::TARGET {
-            self.main.action(translation::TARGET);
-        }
-        if matches!(
-            tag,
-            translation::TARGET | translation::SWAP | settings::TARGET
-        ) {
-            let index = if tag == settings::TARGET {
-                self.settings.language.indexOfSelectedItem() + 1
-            } else {
-                self.main.target.indexOfSelectedItem() + 1
-            };
-            self.settings.language.selectItemAtIndex(index - 1);
+            let index = self.settings.language.indexOfSelectedItem() + 1;
             self.main.target.selectItemAtIndex(index - 1);
             if let Some(d) = &self.defaults {
                 unsafe {
                     d.setObject_forKey(Some(&s(data::language(index))), &s("target"));
                 }
             }
+            self.main.action(translation::TARGET);
         }
     }
 
     fn restart(&mut self) {
         if self.host.as_ref().is_some_and(|host| !host.managed()) {
-            self.set_status("当前服务由其他程序管理，请从原启动入口重启。");
+            self.set_error_status("当前服务由其他程序管理，请从原启动入口重启。");
             return;
         }
         let alert = NSAlert::new(self.app.mtm());
@@ -474,7 +522,7 @@ impl Ui {
                     .selectItemAtIndex(self.main.target.indexOfSelectedItem());
                 self.card
                     .window
-                    .setFrameOrigin(system::card_frame(self.app.mtm(), 420., 300.).origin);
+                    .setFrameOrigin(system::card_frame(self.app.mtm(), 420., 312.).origin);
                 match system::capture() {
                     Ok(text) => self.card.input.set(&text),
                     Err(e) => self.card.message(&e),
@@ -509,7 +557,13 @@ impl Ui {
                 Event::Models(models) if models["models"].as_array().is_some_and(Vec::is_empty) => {
                     show(&self.guide)
                 }
-                Event::Status(text) | Event::Failed(text) => self.set_status(&text),
+                Event::Status(value) => {
+                    self.settings.update_service_status(&value);
+                    if let Some(item) = &self.menu_status {
+                        item.setTitle(&s(&Aitd::format_status(&value)));
+                    }
+                }
+                Event::Failed(text) => self.set_error_status(&text),
                 _ => {}
             }
         }
@@ -560,11 +614,6 @@ impl Ui {
                 pane.input.text.setSelectedRange(NSRange::new(0, 5));
                 pane.tick(&self.rt, None);
             }
-            self.status.setStringValue(&s(if has("--error") {
-                "本机服务未连接"
-            } else {
-                "Index-Translate-2B Q8_0 · 运行中"
-            }));
             &pane.window
         };
         snapshot(window, path)

@@ -1,6 +1,5 @@
 // 一个标签页的翻译会话：开启后观察视口，把进入范围的段落交给后台，按段插入译文；关闭时完整还原页面。
-import type { TranslateErrorCode } from "@ai-translate/core";
-import { stripMarkers, toMarkup } from "./markup.ts";
+import { canUseMarkup, stripMarkers, toTagged, type TranslateErrorCode } from "@ai-translate/core";
 import { PAGE_PORT, type BackgroundToPage, type PageToBackground, type QueueItem } from "../shared/messages.ts";
 import { loadSettings, type Settings } from "../shared/settings.ts";
 import { BlockFinder, viewportDistance } from "./blocks.ts";
@@ -158,7 +157,7 @@ export class PageSession {
         hadStyleAttr: el.hasAttribute("style"),
         hadClassAttr: el.hasAttribute("class"),
         inline: isShortText(text),
-        markup: toMarkup(nodes),
+        markup: canUseMarkup(nodes) ? toTagged(nodes) : null,
         refs,
       };
       el.setAttribute(ID_ATTR, block.id);

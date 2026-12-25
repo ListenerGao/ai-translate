@@ -45,7 +45,6 @@ export type TabCommand = { type: "toggle" } | { type: "status" } | { type: "dete
 
 export interface TabStatus {
   active: boolean;
-  wasmFailed?: boolean;
   /** 这个标签页正在用的原文语言（"auto" 或语言代码）和目标语言 */
   source: string;
   target: string;

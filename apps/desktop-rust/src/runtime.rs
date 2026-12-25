@@ -151,6 +151,11 @@ impl Host {
                 agent: true,
             };
             host.wait_ready().await?;
+            // 刚拉起 LaunchAgent 时立即触发模型加载，不等开机自启的 60 秒延时。
+            let _ = host
+                .client
+                .call(reqwest::Method::POST, "/api/model/load", None)
+                .await;
             return Ok(host);
         }
         let dir = helpers().ok_or("未找到内置 aitd，请先启动本机服务")?;
@@ -241,6 +246,10 @@ impl Drop for Host {
     fn drop(&mut self) {
         if self.agent {
             launchctl(&["kill", "SIGTERM", &agent_target()]);
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(6) && !free(self.port) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
         if let Some(mut child) = self.process.take() {
             drop(child.stdin.take());

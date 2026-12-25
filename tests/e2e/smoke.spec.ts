@@ -5,7 +5,7 @@ test("插件能加载，后台 service worker 在运行", async ({ background, e
   expect(background.url()).toBe(`chrome-extension://${extensionId}/background.js`);
 });
 
-test("Wasm 随脚本打包，普通网页不能读取扩展文件", async ({ context, background, extensionId, site }) => {
+test("普通网页不能读取扩展文件，权限范围保持不变", async ({ context, background, extensionId, site }) => {
   const manifest = await background.evaluate(() => chrome.runtime.getManifest());
   expect(manifest.permissions).toEqual(["storage", "scripting"]);
   expect(manifest.web_accessible_resources).toBeUndefined();

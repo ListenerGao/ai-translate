@@ -1,18 +1,116 @@
 use super::*;
+use objc2::AnyThread;
 use objc2_app_kit::NSAutoresizingMaskOptions as Mask;
+use objc2_foundation::{NSArray, NSAttributedString};
+use std::ptr::NonNull;
 
 pub fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 
-pub fn window(
+// MARK: 品牌色与语义色（对齐旧版 Theme.swift，浅深色自动适配）
+
+pub fn rgb(hex: u32, alpha: f64) -> Retained<NSColor> {
+    let r = ((hex >> 16) & 0xFF) as f64 / 255.0;
+    let g = ((hex >> 8) & 0xFF) as f64 / 255.0;
+    let b = (hex & 0xFF) as f64 / 255.0;
+    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, alpha)
+}
+
+pub fn brand_color() -> Retained<NSColor> {
+    rgb(0x2852C8, 1.0)
+}
+
+pub fn paragraph_highlight_color() -> Retained<NSColor> {
+    rgb(0x2852C8, 0.14)
+}
+
+pub fn dynamic_color(light_hex: u32, dark_hex: u32) -> Retained<NSColor> {
+    dynamic_alpha(light_hex, 1.0, dark_hex, 1.0)
+}
+
+pub fn dynamic_alpha(
+    light_hex: u32,
+    light_a: f64,
+    dark_hex: u32,
+    dark_a: f64,
+) -> Retained<NSColor> {
+    let light = rgb(light_hex, light_a);
+    let dark = rgb(dark_hex, dark_a);
+    let block = block2::RcBlock::new(
+        move |appearance: NonNull<NSAppearance>| -> NonNull<NSColor> {
+            let app = unsafe { appearance.as_ref() };
+            let dark_name = unsafe { NSAppearanceNameDarkAqua };
+            let aqua_name = unsafe { NSAppearanceNameAqua };
+            let names = NSArray::from_slice(&[dark_name, aqua_name]);
+            let is_dark = app
+                .bestMatchFromAppearancesWithNames(&names)
+                .is_some_and(|matched| matched.to_string() == dark_name.to_string());
+            if is_dark {
+                NonNull::from(&*dark)
+            } else {
+                NonNull::from(&*light)
+            }
+        },
+    );
+    unsafe {
+        let cls = objc2::runtime::AnyClass::get(c"NSColor").unwrap();
+        let raw: Option<Retained<NSColor>> =
+            msg_send![cls, colorWithName: Option::<&NSString>::None, dynamicProvider: &*block];
+        raw.unwrap()
+    }
+}
+
+pub fn settings_sidebar_color() -> Retained<NSColor> {
+    dynamic_color(0xEDEDED, 0x2B2B2B)
+}
+
+pub fn settings_content_color() -> Retained<NSColor> {
+    dynamic_color(0xF9F9F9, 0x1F1F1F)
+}
+
+pub fn card_bg_color() -> Retained<NSColor> {
+    dynamic_color(0xFFFFFF, 0x1F2227)
+}
+
+pub fn result_card_bg_color() -> Retained<NSColor> {
+    // 浅色叠加 3.5% 品牌蓝（#2852C8），深色同理
+    dynamic_color(0xF8F9FD, 0x1F242D)
+}
+
+pub fn card_line_color() -> Retained<NSColor> {
+    dynamic_color(0xE5E7EB, 0x33373E)
+}
+
+pub fn card_border_color() -> Retained<NSColor> {
+    dynamic_alpha(0x000000, 0.08, 0xFFFFFF, 0.10)
+}
+
+pub fn pill_bg_color() -> Retained<NSColor> {
+    dynamic_alpha(0x000000, 0.06, 0xFFFFFF, 0.09)
+}
+
+pub fn soft_btn_bg_color() -> Retained<NSColor> {
+    dynamic_alpha(0x000000, 0.07, 0xFFFFFF, 0.10)
+}
+
+pub fn group_fill_color() -> Retained<NSColor> {
+    dynamic_alpha(0x000000, 0.045, 0xFFFFFF, 0.06)
+}
+
+// MARK: 窗口工厂（透明一体标题栏 / 无边框浮动卡片）
+
+pub fn window_unified(
     mtm: MainThreadMarker,
     title: &str,
     width: f64,
     height: f64,
     resize: bool,
+    hide_min_zoom: bool,
 ) -> Retained<NSWindow> {
-    let mut style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
+    let mut style = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::FullSizeContentView;
     if resize {
         style |= NSWindowStyleMask::Resizable | NSWindowStyleMask::Miniaturizable;
     }
@@ -25,66 +123,415 @@ pub fn window(
             false,
         )
     };
-    prepare(window, title, width, height)
+    window.setTitlebarAppearsTransparent(true);
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    window.setMovableByWindowBackground(true);
+    if hide_min_zoom {
+        if let Some(btn) = window.standardWindowButton(NSWindowButton::MiniaturizeButton) {
+            btn.setHidden(true);
+        }
+        if let Some(btn) = window.standardWindowButton(NSWindowButton::ZoomButton) {
+            btn.setHidden(true);
+        }
+    }
+    prepare(window, title, width, height, true)
 }
 
 pub fn card_window(mtm: MainThreadMarker, width: f64, height: f64) -> Retained<NSWindow> {
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
         mtm.alloc(),
         rect(0., 0., width, height),
-        NSWindowStyleMask::Titled
-            | NSWindowStyleMask::Closable
-            | NSWindowStyleMask::NonactivatingPanel,
+        NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
         NSBackingStoreType::Buffered,
         false,
     );
     panel.setFloatingPanel(true);
     panel.setHidesOnDeactivate(false);
-    prepare(panel.into_super(), "AI Translate", width, height)
+    let win: Retained<NSWindow> = panel.into_super();
+    win.setOpaque(false);
+    win.setBackgroundColor(Some(&NSColor::clearColor()));
+    win.setHasShadow(true);
+    win.setMovableByWindowBackground(true);
+    prepare(win, "AI Translate", width, height, false)
 }
 
-fn prepare(window: Retained<NSWindow>, title: &str, width: f64, height: f64) -> Retained<NSWindow> {
+fn prepare(
+    window: Retained<NSWindow>,
+    title: &str,
+    width: f64,
+    height: f64,
+    fill_window_bg: bool,
+) -> Retained<NSWindow> {
     unsafe {
         window.setReleasedWhenClosed(false);
     }
     window.setTitle(&s(title));
     window.setContentMinSize(NSSize::new(width, height));
     window.center();
-    let view = window.contentView().unwrap();
-    let bg = label(&view, "", view.bounds(), 13.);
-    bg.setDrawsBackground(true);
-    bg.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
-    bg.setAutoresizingMask(Mask::ViewWidthSizable | Mask::ViewHeightSizable);
+    if fill_window_bg {
+        let view = window.contentView().unwrap();
+        let bg = box_view(
+            &view,
+            view.bounds(),
+            0.,
+            &NSColor::windowBackgroundColor(),
+            None,
+            0.,
+        );
+        bg.setAutoresizingMask(Mask::ViewWidthSizable | Mask::ViewHeightSizable);
+    }
     window
 }
 
-pub fn label(view: &NSView, title: &str, frame: NSRect, size: f64) -> Retained<NSTextField> {
+// MARK: 图形与图标（SF Symbols、Remix Icon 菜单栏图标、品牌 App 图标）
+
+pub fn sf_icon(name: &str, size: f64, weight: NSFontWeight) -> Option<Retained<NSImage>> {
+    let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&s(name), None)?;
+    let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(size, weight);
+    img.imageWithSymbolConfiguration(&cfg).or(Some(img))
+}
+
+pub fn icon_view(
+    parent: &NSView,
+    symbol: &str,
+    size: f64,
+    weight: NSFontWeight,
+    tint: &NSColor,
+    frame: NSRect,
+) -> Retained<NSImageView> {
+    let mtm = parent.mtm();
+    let img_view = NSImageView::initWithFrame(mtm.alloc(), frame);
+    if let Some(img) = sf_icon(symbol, size, weight) {
+        img_view.setImage(Some(&img));
+    }
+    img_view.setContentTintColor(Some(tint));
+    img_view.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+    parent.addSubview(&img_view);
+    img_view
+}
+
+/// 菜单栏与划词卡片使用的「中→A」模板图标（Remix Icon 4.9.1 translate，对齐 StatusIcon.swift）
+pub fn translate_status_icon() -> Retained<NSImage> {
+    let size = NSSize::new(20., 18.);
+    let image = NSImage::initWithSize(NSImage::alloc(), size);
+    #[allow(deprecated)]
+    image.lockFocus();
+    let path = build_translate_path(1.5, 0.5, 17.0 / 24.0);
+    NSColor::blackColor().setFill();
+    path.fill();
+    #[allow(deprecated)]
+    image.unlockFocus();
+    image.setTemplate(true);
+    image.setAccessibilityDescription(Some(&s("AI Translate")));
+    image
+}
+
+/// 品牌蓝圆角方底 + 白色「中→A」图标（若 App Bundle 已有图标则直接复用，离屏预览也清晰）
+pub fn app_icon_image(mtm: MainThreadMarker) -> Retained<NSImage> {
+    let app = NSApplication::sharedApplication(mtm);
+    if let Some(img) = app.applicationIconImage()
+        && img.size().width >= 32.
+        && std::env::current_exe()
+            .ok()
+            .is_some_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS"))
+    {
+        return img;
+    }
+    let size = NSSize::new(128., 128.);
+    let image = NSImage::initWithSize(NSImage::alloc(), size);
+    #[allow(deprecated)]
+    image.lockFocus();
+    let bg =
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect(4., 4., 120., 120.), 26., 26.);
+    brand_color().setFill();
+    bg.fill();
+    let glyph = 78.0;
+    let offset = (128.0 - glyph) / 2.0;
+    let path = build_translate_path(offset, offset, glyph / 24.0);
+    NSColor::whiteColor().setFill();
+    path.fill();
+    #[allow(deprecated)]
+    image.unlockFocus();
+    image
+}
+
+fn build_translate_path(ox: f64, oy: f64, scale: f64) -> Retained<NSBezierPath> {
+    const D: &str = "M 5 15 V 17 C 5 18.0544 5.81588 18.9182 6.85074 18.9945 L 7 19 H 10 V 21 H 7 C 4.79086 21 3 19.2091 3 17 V 15 H 5 Z \
+        M 18 10 L 22.4 21 H 20.245 L 19.044 18 H 14.954 L 13.755 21 H 11.601 L 16 10 H 18 Z \
+        M 17 12.8852 L 15.753 16 H 18.245 L 17 12.8852 Z \
+        M 8 2 V 4 H 12 V 11 H 8 V 14 H 6 V 11 H 2 V 4 H 6 V 2 H 8 Z \
+        M 17 3 C 19.2091 3 21 4.79086 21 7 V 9 H 19 V 7 C 19 5.89543 18.1046 5 17 5 H 14 V 3 H 17 Z \
+        M 6 6 H 4 V 9 H 6 V 6 Z \
+        M 10 6 H 8 V 9 H 10 V 6 Z";
+    let pt = |x: f64, y: f64| NSPoint::new(ox + x * scale, oy + (24.0 - y) * scale);
+    let path = NSBezierPath::bezierPath();
+    let tokens: Vec<&str> = D.split_whitespace().collect();
+    let mut i = 0;
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    while i < tokens.len() {
+        match tokens[i] {
+            "M" => {
+                cx = tokens[i + 1].parse().unwrap();
+                cy = tokens[i + 2].parse().unwrap();
+                path.moveToPoint(pt(cx, cy));
+                i += 3;
+            }
+            "L" => {
+                cx = tokens[i + 1].parse().unwrap();
+                cy = tokens[i + 2].parse().unwrap();
+                path.lineToPoint(pt(cx, cy));
+                i += 3;
+            }
+            "H" => {
+                cx = tokens[i + 1].parse().unwrap();
+                path.lineToPoint(pt(cx, cy));
+                i += 2;
+            }
+            "V" => {
+                cy = tokens[i + 1].parse().unwrap();
+                path.lineToPoint(pt(cx, cy));
+                i += 2;
+            }
+            "C" => {
+                let x1: f64 = tokens[i + 1].parse().unwrap();
+                let y1: f64 = tokens[i + 2].parse().unwrap();
+                let x2: f64 = tokens[i + 3].parse().unwrap();
+                let y2: f64 = tokens[i + 4].parse().unwrap();
+                cx = tokens[i + 5].parse().unwrap();
+                cy = tokens[i + 6].parse().unwrap();
+                path.curveToPoint_controlPoint1_controlPoint2(pt(cx, cy), pt(x1, y1), pt(x2, y2));
+                i += 7;
+            }
+            "Z" => {
+                path.closePath();
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    path
+}
+
+// MARK: 卡片、分割线、圆点、标签与按钮
+
+pub fn box_view(
+    parent: &NSView,
+    frame: NSRect,
+    radius: f64,
+    fill: &NSColor,
+    border: Option<&NSColor>,
+    border_width: f64,
+) -> Retained<NSBox> {
+    let b = NSBox::initWithFrame(parent.mtm().alloc(), frame);
+    b.setBoxType(NSBoxType::Custom);
+    b.setTitlePosition(NSTitlePosition::NoTitle);
+    b.setContentViewMargins(NSSize::new(0., 0.));
+    b.setCornerRadius(radius);
+    b.setFillColor(fill);
+    if let Some(color) = border {
+        b.setBorderColor(color);
+        b.setBorderWidth(border_width);
+    } else {
+        b.setBorderWidth(0.);
+    }
+    parent.addSubview(&b);
+    b
+}
+
+pub fn divider(parent: &NSView, frame: NSRect) -> Retained<NSBox> {
+    box_view(parent, frame, 0., &card_line_color(), None, 0.)
+}
+
+pub fn status_dot(parent: &NSView, x: f64, y: f64, size: f64, color: &NSColor) -> Retained<NSBox> {
+    box_view(parent, rect(x, y, size, size), size / 2., color, None, 0.)
+}
+
+pub fn label_styled(
+    view: &NSView,
+    title: &str,
+    frame: NSRect,
+    size: f64,
+    weight: NSFontWeight,
+    color: &NSColor,
+) -> Retained<NSTextField> {
     let field = NSTextField::labelWithString(&s(title), view.mtm());
     field.setFrame(frame);
-    field.setFont(Some(&NSFont::systemFontOfSize(size)));
+    field.setFont(Some(&NSFont::systemFontOfSize_weight(size, weight)));
+    field.setTextColor(Some(color));
     view.addSubview(&field);
     field
 }
 
-pub fn button(
+pub fn wrapping_label(
     view: &NSView,
+    title: &str,
+    frame: NSRect,
+    size: f64,
+    color: &NSColor,
+) -> Retained<NSTextField> {
+    let field = NSTextField::wrappingLabelWithString(&s(title), view.mtm());
+    field.setFrame(frame);
+    field.setFont(Some(&NSFont::systemFontOfSize(size)));
+    field.setTextColor(Some(color));
+    view.addSubview(&field);
+    field
+}
+
+pub fn attributed(
+    text: &str,
+    size: f64,
+    weight: NSFontWeight,
+    color: &NSColor,
+    align: NSTextAlignment,
+) -> Retained<NSAttributedString> {
+    let style = NSMutableParagraphStyle::new();
+    style.setAlignment(align);
+    let font = NSFont::systemFontOfSize_weight(size, weight);
+    let keys = [
+        unsafe { NSFontAttributeName },
+        unsafe { NSForegroundColorAttributeName },
+        unsafe { NSParagraphStyleAttributeName },
+    ];
+    let vals: [&AnyObject; 3] = [&font, color, &style];
+    let attrs = NSDictionary::from_slices(&keys, &vals);
+    unsafe {
+        NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            &s(text),
+            Some(&attrs),
+        )
+    }
+}
+
+/// 柔和圆角按钮（对齐旧版 SoftButtonStyle：7pt 圆角，浅灰底或品牌蓝底白字）
+pub fn soft_button(
+    parent: &NSView,
     controller: &Controller,
     title: &str,
     tag: isize,
     frame: NSRect,
-) -> Retained<NSButton> {
-    let button = unsafe {
+    prominent: bool,
+) -> (Retained<NSBox>, Retained<NSButton>) {
+    let bg = if prominent {
+        brand_color()
+    } else {
+        soft_btn_bg_color()
+    };
+    let fg = if prominent {
+        NSColor::whiteColor()
+    } else {
+        NSColor::labelColor()
+    };
+    let container = box_view(parent, frame, 7., &bg, None, 0.);
+    let inner = container.contentView().unwrap();
+    let btn = unsafe {
         NSButton::buttonWithTitle_target_action(
             &s(title),
             Some(controller),
             Some(sel!(action:)),
-            view.mtm(),
+            parent.mtm(),
         )
     };
-    button.setTag(tag);
-    button.setFrame(frame);
-    view.addSubview(&button);
-    button
+    btn.setBordered(false);
+    btn.setTag(tag);
+    btn.setFrame(rect(0., 0., frame.size.width, frame.size.height));
+    btn.setAutoresizingMask(Mask::ViewWidthSizable | Mask::ViewHeightSizable);
+    btn.setAttributedTitle(&attributed(
+        title,
+        13.,
+        unsafe { NSFontWeightMedium },
+        &fg,
+        NSTextAlignment::Center,
+    ));
+    inner.addSubview(&btn);
+    (container, btn)
+}
+
+pub fn set_soft_button_title(btn: &NSButton, title: &str, prominent: bool) {
+    let fg = if prominent {
+        NSColor::whiteColor()
+    } else {
+        NSColor::labelColor()
+    };
+    btn.setAttributedTitle(&attributed(
+        title,
+        13.,
+        unsafe { NSFontWeightMedium },
+        &fg,
+        NSTextAlignment::Center,
+    ));
+}
+
+pub fn set_soft_button_enabled(btn: &NSButton, enabled: bool) {
+    btn.setEnabled(enabled);
+    if let Some(container) = unsafe { btn.superview().and_then(|v| v.superview()) }
+        && let Ok(box_v) = container.downcast::<NSBox>()
+    {
+        box_v.setWantsLayer(true);
+        box_v.setAlphaValue(if enabled { 1.0 } else { 0.45 });
+    }
+}
+
+/// 纯文字无边框按钮（如「翻译 ⌘↩」、蓝色链接按钮）
+#[allow(clippy::too_many_arguments)]
+pub fn plain_button(
+    parent: &NSView,
+    controller: &Controller,
+    title: &str,
+    tag: isize,
+    frame: NSRect,
+    size: f64,
+    weight: NSFontWeight,
+    color: &NSColor,
+    align: NSTextAlignment,
+) -> Retained<NSButton> {
+    let btn = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            &s(title),
+            Some(controller),
+            Some(sel!(action:)),
+            parent.mtm(),
+        )
+    };
+    btn.setBordered(false);
+    btn.setTag(tag);
+    btn.setFrame(frame);
+    btn.setAttributedTitle(&attributed(title, size, weight, color, align));
+    parent.addSubview(&btn);
+    btn
+}
+
+/// 无边框 SF Symbol 图标按钮
+#[allow(clippy::too_many_arguments)]
+pub fn icon_button(
+    parent: &NSView,
+    controller: &Controller,
+    symbol: &str,
+    tag: isize,
+    frame: NSRect,
+    size: f64,
+    weight: NSFontWeight,
+    tint: &NSColor,
+) -> Retained<NSButton> {
+    let btn = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            &s(""),
+            Some(controller),
+            Some(sel!(action:)),
+            parent.mtm(),
+        )
+    };
+    btn.setBordered(false);
+    btn.setImagePosition(NSCellImagePosition::ImageOnly);
+    if let Some(img) = sf_icon(symbol, size, weight) {
+        btn.setImage(Some(&img));
+    }
+    btn.setContentTintColor(Some(tint));
+    btn.setTag(tag);
+    btn.setFrame(frame);
+    parent.addSubview(&btn);
+    btn
 }
 
 pub fn popup(
@@ -103,18 +550,43 @@ pub fn popup(
     popup
 }
 
-pub fn language_popup(
-    view: &NSView,
+/// 胶囊形语言选择器（固定宽 100、高 28、灰底圆角 14，居中字 + 右侧小箭头，对齐 LanguagePill）
+pub fn pill_language_popup(
+    parent: &NSView,
     controller: &Controller,
     tag: isize,
     frame: NSRect,
     source: bool,
-) -> Retained<NSPopUpButton> {
-    let popup = popup(view, controller, tag, frame);
-    for (_, title) in data::LANGUAGES.iter().skip(usize::from(!source)) {
-        popup.addItemWithTitle(&s(title));
+) -> (Retained<NSBox>, Retained<NSPopUpButton>) {
+    let pill = box_view(
+        parent,
+        frame,
+        frame.size.height / 2.,
+        &pill_bg_color(),
+        None,
+        0.,
+    );
+    let inner = pill.contentView().unwrap();
+    let pop = NSPopUpButton::initWithFrame_pullsDown(
+        parent.mtm().alloc(),
+        rect(6., 0., frame.size.width - 12., frame.size.height),
+        false,
+    );
+    pop.setBordered(false);
+    pop.setFont(Some(&NSFont::systemFontOfSize_weight(13., unsafe {
+        NSFontWeightMedium
+    })));
+    pop.setAlignment(NSTextAlignment::Center);
+    unsafe {
+        pop.setTarget(Some(controller));
+        pop.setAction(Some(sel!(action:)));
     }
-    popup
+    pop.setTag(tag);
+    for (_, title) in data::LANGUAGES.iter().skip(usize::from(!source)) {
+        pop.addItemWithTitle(&s(title));
+    }
+    inner.addSubview(&pop);
+    (pill, pop)
 }
 
 pub fn menu_item(menu: &NSMenu, controller: &Controller, title: &str, tag: isize, key: &str) {
@@ -126,6 +598,8 @@ pub fn menu_item(menu: &NSMenu, controller: &Controller, title: &str, tag: isize
     }
     item.setTag(tag);
 }
+
+// MARK: 拖放与无边框文本编辑器
 
 define_class!(
     #[unsafe(super=NSTextView)]
@@ -165,15 +639,33 @@ pub fn dropped_file(board: &NSPasteboard) -> Option<PathBuf> {
 pub struct Editor {
     pub scroll: Retained<NSScrollView>,
     pub text: Retained<NSTextView>,
+    line_spacing: f64,
+    font_size: f64,
+    text_color: Retained<NSColor>,
 }
 
 impl Editor {
-    pub fn new(view: &NSView, frame: NSRect, editable: bool, size: f64) -> Self {
-        Self::build(view, frame, editable, size, None)
+    pub fn new(
+        view: &NSView,
+        frame: NSRect,
+        editable: bool,
+        size: f64,
+        line_spacing: f64,
+        color: Retained<NSColor>,
+    ) -> Self {
+        Self::build(view, frame, editable, size, line_spacing, color, None)
     }
 
     pub fn file_drop(view: &NSView, frame: NSRect, editable: bool, c: &Controller) -> Self {
-        Self::build(view, frame, editable, 16., Some(c))
+        Self::build(
+            view,
+            frame,
+            editable,
+            15.,
+            4.,
+            NSColor::labelColor(),
+            Some(c),
+        )
     }
 
     fn build(
@@ -181,50 +673,84 @@ impl Editor {
         frame: NSRect,
         editable: bool,
         size: f64,
+        line_spacing: f64,
+        text_color: Retained<NSColor>,
         controller: Option<&Controller>,
     ) -> Self {
         let mtm = view.mtm();
         let scroll = NSScrollView::initWithFrame(mtm.alloc(), frame);
         scroll.setHasVerticalScroller(true);
-        scroll.setBorderType(NSBorderType::BezelBorder);
+        scroll.setBorderType(NSBorderType::NoBorder);
+        scroll.setDrawsBackground(false);
         let content = scroll.contentSize();
-        let frame = rect(0., 0., content.width, content.height);
+        let inner = rect(0., 0., content.width, content.height);
         let text = if let Some(c) = controller {
             let allocated = FileDropView::alloc(mtm).set_ivars(objc2::rc::Weak::new(c));
             let text: Retained<FileDropView> =
-                unsafe { msg_send![super(allocated),initWithFrame:frame] };
-            text.registerForDraggedTypes(&objc2_foundation::NSArray::from_slice(&[unsafe {
+                unsafe { msg_send![super(allocated),initWithFrame:inner] };
+            text.registerForDraggedTypes(&NSArray::from_slice(&[unsafe {
                 NSPasteboardTypeFileURL
             }]));
             text.into_super()
         } else {
-            NSTextView::initWithFrame(mtm.alloc(), frame)
+            NSTextView::initWithFrame(mtm.alloc(), inner)
         };
         text.setRichText(false);
         text.setEditable(editable);
         text.setAllowsUndo(editable);
+        text.setDrawsBackground(false);
         text.setFont(Some(&NSFont::systemFontOfSize(size)));
-        text.setTextContainerInset(NSSize::new(10., 10.));
+        text.setTextColor(Some(&text_color));
+        text.setInsertionPointColor(Some(&brand_color()));
+        let style = NSMutableParagraphStyle::new();
+        style.setLineSpacing(line_spacing);
+        text.setDefaultParagraphStyle(Some(&style));
+        text.setTextContainerInset(NSSize::new(11., 4.));
         text.setMinSize(NSSize::new(0., content.height));
         text.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
         text.setVerticallyResizable(true);
         text.setHorizontallyResizable(false);
         text.setAutoresizingMask(Mask::ViewWidthSizable);
-        // AppKit owns the text system for this view. Access it only on the main thread.
         let container = unsafe { text.textContainer() }.unwrap();
         container.setContainerSize(NSSize::new(content.width, f64::MAX));
         container.setWidthTracksTextView(true);
         scroll.setDocumentView(Some(&text));
         view.addSubview(&scroll);
-        Self { scroll, text }
+        Self {
+            scroll,
+            text,
+            line_spacing,
+            font_size: size,
+            text_color,
+        }
     }
 
     pub fn get(&self) -> String {
         self.text.string().to_string()
     }
+
     pub fn set(&self, value: &str) {
         self.text.setString(&s(value));
+        let len = self.text.string().length();
+        if len > 0
+            && let Some(storage) = unsafe { self.text.textStorage() }
+        {
+            let style = NSMutableParagraphStyle::new();
+            style.setLineSpacing(self.line_spacing);
+            let font = NSFont::systemFontOfSize(self.font_size);
+            let keys = [
+                unsafe { NSFontAttributeName },
+                unsafe { NSForegroundColorAttributeName },
+                unsafe { NSParagraphStyleAttributeName },
+            ];
+            let vals: [&AnyObject; 3] = [&font, &self.text_color, &style];
+            let attrs = NSDictionary::from_slices(&keys, &vals);
+            unsafe {
+                storage.addAttributes_range(&attrs, NSRange::new(0, len));
+            }
+        }
     }
+
     pub fn offset(&self) -> f64 {
         self.scroll.contentView().bounds().origin.y
     }
@@ -264,7 +790,7 @@ impl Editor {
         if selected.length == 0 {
             return;
         }
-        let color = NSColor::controlAccentColor().colorWithAlphaComponent(0.16);
+        let color = paragraph_highlight_color();
         for (here, there) in ranges.iter().zip(other) {
             if there.location < selected.location + selected.length
                 && selected.location < there.location + there.length
@@ -292,7 +818,16 @@ impl Editor {
 }
 
 pub fn snapshot(window: &NSWindow, path: &std::path::Path) -> Result<(), String> {
-    let view = window.contentView().unwrap();
+    let view = window
+        .contentView()
+        .and_then(|v| {
+            if window.styleMask().contains(NSWindowStyleMask::Titled) {
+                unsafe { v.superview() }.or(Some(v))
+            } else {
+                Some(v)
+            }
+        })
+        .unwrap();
     let bounds = view.bounds();
     view.layoutSubtreeIfNeeded();
     window.display();

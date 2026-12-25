@@ -199,15 +199,15 @@ ait status                                           # 看 aitd、模型、队�
 
 在仓库根目录使用 Node 22 和 Rust 1.88 以上。现有 Swift 桌面端和默认 `npm run aitd`、`npm run ait` 仍走原来的 Node 服务。Rust 版用独立命令启动，兼容原有 API 1 和缓存格式。
 
-- `npm run build` 编译插件。首次构建需要 Rustup，缺少 Wasm 目标时在项目的 `target/` 里安装隔离工具链和 `wasm-bindgen-cli`。Wasm 内嵌在脚本中，插件无需下载远程代码。
-- `npm run test:rust` 运行 Rust 工作区测试及命令行黑盒测试。先执行 `npm run e2e:install` 安装本地 Chromium，再用 `npm run e2e:rust` 联调插件、Rust 服务和模拟模型。
+- `npm run build` 编译纯 TypeScript 插件（约 168 KB，不依赖 Wasm）和旧版命令行。
+- `npm run test:rust` 运行 Rust 工作区测试及命令行黑盒测试。先执行 `npm run e2e:install` 安装本地 Chromium，再用 `npm run e2e:rust` 联调纯 TypeScript 插件、Rust 服务和模拟模型。
 - `npm run aitd:rust` 前台启动 Rust 服务，`npm run ait:rust -- status` 查看状态。开发时使用独立的 `AIT_HOME`、`AIT_PORT`、`AIT_LLAMA_PORT` 和 `AIT_URL`，服务与客户端使用同一测试目录。模型在该目录的 `models/` 下，`AIT_LLAMA_SERVER` 指向已有的本机模型服务程序。
 
 #### Rust 桌面开发包
 
 - `npm run desktop:rust:test` 运行桌面单测和隔离联调。需要 macOS、Node 22、Python 3 和可用的 AppKit 会话。测试在 `.tmp/desktop-rust/` 创建临时数据目录，使用模拟模型，检查端口回退、翻译、文件、术语表、模型切换及退出清理。
 - `npm run desktop:rust:build` 在 `apps/desktop-rust/build/dev.*/` 创建独立的 `AI Translate.app`，打印完整路径。包内含原生 `aitd` 和 `ait`。若本机有 Goal 9 的 llama.cpp b11669 压缩包，校验 SHA-256 后一并打入，否则用 `AIT_LLAMA_SERVER` 指定本地可执行文件。开发包使用临时签名。
-- `npm run release:rust`（或 `scripts/package-release-rust.sh [--no-zip]`）构建 Rust 原生 Apple Silicon 发布包 `release/AI-Translate-<版本>-rust-macos-arm64.zip`（约 21 MiB，不含 Node.js 和旧服务脚本）。脚本将原生 arm64 的 `AITranslate`、`aitd`、`ait` 和固定版本 `llama-server b11669` 组装进 App，校验证明无非系统动态库依赖后用本机自签名证书 `AI Translate Local Signing` 由内到外签名，并附「Chrome 插件」、使用说明、`THIRD_PARTY_NOTICES.md`、`rust-crates-NOTICES.txt` 与 `release-manifest.json`。不覆盖旧版发布包，便于并存演练升级与回退。
+- `npm run release:rust`（或 `scripts/package-release-rust.sh [--no-zip]`）构建 Rust 原生 Apple Silicon 发布包 `release/AI-Translate-<版本>-rust-macos-arm64.zip`（约 19 MiB，不含 Node.js 和旧服务脚本）。脚本将原生 arm64 的 `AITranslate`、`aitd`、`ait` 和固定版本 `llama-server b11669` 组装进 App，校验证明无非系统动态库依赖后用本机自签名证书 `AI Translate Local Signing` 由内到外签名，并附纯 TypeScript「Chrome 插件」（168 KB）、使用说明、`THIRD_PARTY_NOTICES.md`、`rust-crates-NOTICES.txt` 与 `release-manifest.json`。不覆盖旧版发布包，便于并存演练升级与回退。
 - 通过 `Contents/MacOS/AITranslate --snapshot <新文件.png>` 离屏预览。可加 `--dark`、`--selection`、`--error`、`--translate-text <文件>`、`--card`、`--file`、`--guide`、`--about` 或 `--settings general|shortcuts|glossary|service|models`。快照使用示例译文。
 - 在单独的 `AIT_HOME` 中放置模型副本，设置独立的 `AIT_URL` 和 `AIT_LLAMA_PORT`，运行 `Contents/MacOS/AITranslate --check-service`。此命令用固定样例检查翻译，退出时停止自己启动的服务。直接启动桌面程序时，未指定测试目录则使用正式应用的偏好和服务。
 

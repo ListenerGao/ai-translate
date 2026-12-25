@@ -1,6 +1,5 @@
 // 译文显示：样式、段落下的译文节点、页面右上角的提示条。
-import type { ParsedNode } from "@ai-translate/core";
-import { parseMarkup, stripMarkers } from "./markup.ts";
+import { parseMarkup, stripMarkers, type ParsedNode } from "@ai-translate/core";
 import type { DisplayMode } from "../shared/settings.ts";
 import { boxKind, insertionPoint } from "./blocks.ts";
 

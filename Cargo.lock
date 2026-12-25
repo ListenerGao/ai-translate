@@ -280,17 +280,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "extension-wasm"
-version = "0.2.4"
-dependencies = [
- "ait-core",
- "regex",
- "serde",
- "serde_json",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

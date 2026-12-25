@@ -108,10 +108,6 @@ async function renderStatus(): Promise<void> {
 async function toggle(): Promise<void> {
   toggleButton.disabled = true;
   const status: TabStatus | null = await chrome.runtime.sendMessage({ type: "toggle-tab", tabId } satisfies RuntimeMessage);
-  if (status?.wasmFailed) {
-    $("detect").textContent = "插件核心加载失败，请重新加载插件并刷新网页";
-    return;
-  }
   active = status?.active ?? active;
   renderToggle();
   toggleButton.disabled = false;
@@ -165,11 +161,6 @@ async function init(): Promise<void> {
   const tab = await targetTab();
   const status: TabStatus | null =
     tab?.id === undefined ? null : await chrome.tabs.sendMessage(tab.id, { type: "status" } satisfies TabCommand).catch(() => null);
-  if (status?.wasmFailed) {
-    $("detect").textContent = "插件核心加载失败，请重新加载插件并刷新网页";
-    source.disabled = target.disabled = true;
-    return;
-  }
   if (tab?.id === undefined || tab.url === undefined || status === null) {
     $("detect").textContent = "此页面无法翻译：浏览器内置页面、应用商店等不允许插件运行；插件刚安装完成后，已打开的页面需刷新后才能使用";
     source.disabled = target.disabled = true;

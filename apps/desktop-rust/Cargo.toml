@@ -18,12 +18,15 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSAppearance", "NSControl", "NSWindow", "NSView", "NSResponder", "NSTextField", "NSFont",
     "NSColor", "NSGraphics", "NSImageRep", "NSBitmapImageRep", "NSStatusBar", "NSStatusItem",
     "NSStatusBarButton", "NSMenu", "NSMenuItem", "NSButton", "NSPasteboard", "NSScreen",
-    "NSEvent", "NSText", "NSRunningApplication", "NSAttributedString", "NSDragging", "NSGraphicsContext",
+    "NSEvent", "NSText", "NSRunningApplication", "NSAttributedString", "NSDragging",
+    "NSGraphicsContext", "NSBox", "NSImage", "NSImageView", "NSImageCell", "NSBezierPath",
+    "NSParagraphStyle", "NSSwitch", "NSAffineTransform", "NSFontDescriptor", "NSTextStorage",
 ] }
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std", "NSArray", "NSBundle", "NSTimer", "NSUserDefaults", "NSNotification", "NSURL",
-    "NSRange", "NSString", "NSData", "NSDictionary", "NSGeometry", "NSObject", "NSEnumerator", "NSAttributedString",
+    "NSRange", "NSString", "NSData", "NSDictionary", "NSGeometry", "NSObject", "NSEnumerator",
+    "NSAttributedString", "NSAffineTransform",
 ] }
 objc2-avf-audio = { version = "0.3.2", default-features = false, features = [
     "std", "AVSpeechSynthesis",

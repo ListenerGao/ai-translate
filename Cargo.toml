@@ -1,9 +1,6 @@
 [workspace]
-members = ["crates/core", "crates/aitd", "crates/ait", "crates/extension-wasm", "apps/desktop-rust"]
+members = ["crates/core", "crates/aitd", "crates/ait", "apps/desktop-rust"]
 resolver = "3"
-
-[profile.release.package.extension-wasm]
-opt-level = "s"
 
 [workspace.package]
 edition = "2024"

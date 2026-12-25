@@ -86,7 +86,7 @@ commit="$(GIT_CONFIG_GLOBAL=/dev/null git -C "$ROOT" rev-parse --short HEAD)"
 dirty="$([[ -n "$(GIT_CONFIG_GLOBAL=/dev/null git -C "$ROOT" status --porcelain)" ]] && echo true || echo false)"
 rustc_version="$(rustc --version)"
 
-echo "1/6 构建插件（Wasm 内嵌）"
+echo "1/6 构建插件（纯 TypeScript）"
 if [[ "${AIT_SKIP_EXT_BUILD:-0}" != "1" ]]; then
   "$node" "$ROOT/apps/extension/build.mjs" >/dev/null
 fi
