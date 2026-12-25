@@ -27,6 +27,7 @@ pub enum Event {
     Glossary(String),
     Saved,
     Models(Value),
+    RemoteModels(Result<Vec<Value>, String>),
     Downloaded(String),
     DownloadProgress(u64, u64),
 }

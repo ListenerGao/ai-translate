@@ -3,6 +3,7 @@ use crate::download;
 use objc2_app_kit::NSAutoresizingMaskOptions as Mask;
 use reqwest::Method;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 pub const GENERAL: isize = 40;
 const GLOSSARY: isize = 42;
@@ -13,22 +14,25 @@ const SAVE: isize = 47;
 const RELOAD: isize = 48;
 const COPY_URL: isize = 49;
 const COPY_KEY: isize = 50;
-const LIST: isize = 51;
-const DOWNLOAD: isize = 52;
-const SWITCH: isize = 53;
-const DELETE: isize = 54;
-const STOP: isize = 55;
+const APPLY_MIRROR: isize = 51;
 const KEY1: isize = 56;
 const KEY2: isize = 57;
 const RESET_KEY1: isize = 58;
 const RESET_KEY2: isize = 59;
-const LOCAL: isize = 60;
 const INSTALL_CLI: isize = 61;
 const LOGIN: isize = 62;
 const OPEN_AX: isize = 63;
 pub const REFRESH_SERVICE: isize = 64;
 pub const LAST: isize = 64;
 pub const RESTART: isize = 65;
+
+// 模型列表动态行按钮 Tag 区间
+pub const MODEL_ROW_START: isize = 1000;
+const MODEL_USE_BASE: isize = 1000;
+const MODEL_DEL_BASE: isize = 1100;
+const MODEL_DL_BASE: isize = 1200;
+const MODEL_STOP: isize = 1300;
+pub const MODEL_ROW_END: isize = 1399;
 
 const PAGES: [(&str, &str, &str); 6] = [
     ("general", "通用", "gearshape"),
@@ -43,6 +47,15 @@ struct NavRow {
     bg: Retained<NSBox>,
     icon: Retained<NSImageView>,
     title: Retained<NSTextField>,
+}
+
+#[derive(Clone)]
+struct ModelEntry {
+    quant: String,
+    size: u64,
+    installed: bool,
+    in_use: bool,
+    partial: u64,
 }
 
 pub struct Settings {
@@ -65,33 +78,70 @@ pub struct Settings {
     recording: Option<(usize, Retained<AnyObject>)>,
     glossary: Editor,
     loaded: Option<String>,
-    mirror: Retained<NSTextField>,
-    local: Retained<NSPopUpButton>,
-    remote: Retained<NSPopUpButton>,
-    current: Retained<NSTextField>,
-    models: Value,
+    // 模型页（滚动详细列表，对齐老版本 ModelsPage.swift）
+    models_scroll: Retained<NSScrollView>,
+    models_doc: Retained<FlippedView>,
+    mirror_value: String,
+    mirror_input: Option<Retained<NSTextField>>,
+    local_models: Value,
+    remote_models: Option<Vec<Value>>,
+    remote_error: Option<String>,
+    model_rows: Vec<ModelEntry>,
+    downloading: Option<(String, u64, u64)>,
+    switching: Option<String>,
+    remote_job: Job,
     job: Job,
     operation: isize,
 }
 
-fn input_field(view: &NSView, value: &str, frame: NSRect) -> Retained<NSTextField> {
-    let field = NSTextField::initWithFrame(view.mtm().alloc(), frame);
-    field.setStringValue(&s(value));
-    field.setFont(Some(&NSFont::systemFontOfSize(13.)));
-    view.addSubview(&field);
-    field
-}
-
-fn section_title(view: &NSView, title: &str, y: f64, width: f64) {
+fn page_heading(view: &NSView, title: &str, h: f64) {
     label_styled(
         view,
         title,
-        rect(40., y, width, 22.),
-        15.,
+        rect(32., h - 56., 400., 26.),
+        18.,
         unsafe { NSFontWeightSemibold },
         &NSColor::labelColor(),
     );
-    divider(view, rect(40., y - 10., width, 1.));
+}
+
+fn group_label(view: &NSView, title: &str, y: f64, width: f64) {
+    label_styled(
+        view,
+        title,
+        rect(36., y, width, 16.),
+        12.,
+        unsafe { NSFontWeightSemibold },
+        &NSColor::secondaryLabelColor(),
+    );
+}
+
+fn section_card(view: &NSView, y: f64, width: f64, height: f64) -> Retained<NSBox> {
+    box_view(
+        view,
+        rect(32., y, width, height),
+        12.,
+        &card_bg_color(),
+        Some(&card_border_color()),
+        1.,
+    )
+}
+
+/// 量化版本说明（沿用老版本 Models.swift 盲评说明，并为其他常见量化提供清晰易懂的解释）
+fn quant_note(quant: &str) -> &'static str {
+    match quant {
+        "Q8_0" => "默认版本；盲评与 Q4_K_M 打平，精度最高",
+        "Q4_K_M" => "推荐；盲评与 Q8_0 打平，体积更小、快约两成",
+        "Q6_K" => "6-bit 高精度量化，质量接近 Q8_0",
+        "Q5_K_M" => "5-bit 均衡量化，兼顾体积与质量",
+        "Q5_K_S" => "5-bit 轻量量化，较 Q5_K_M 更省内存",
+        "Q4_K_S" => "4-bit 轻量量化，体积更小、速度更快",
+        "IQ4_XS" => "4-bit 极简压缩，占用内存极低，质量略有下降",
+        "Q3_K_M" | "Q3_K_L" | "Q3_K_S" => "3-bit 低位宽量化，仅建议低内存设备尝试",
+        "Q2_K" => "2-bit 极限压缩，速度最快但质量明显下降",
+        "F16" | "BF16" => "未量化原始半精度权重，体积与内存占用最大",
+        _ => "GGUF 量化版本；文件越小越省内存，质量可能略有下降",
+    }
 }
 
 fn shortcut(event: &NSEvent) -> Option<system::Combo> {
@@ -153,11 +203,10 @@ pub fn check_shortcut() {
 
 impl Settings {
     pub fn new(c: &Controller, defaults: Option<&NSUserDefaults>, language: isize) -> Self {
-        // 对齐 docs/images/desktop-service.png：760×560，左侧 168pt 导航栏 + 右侧 592pt 内容区
-        let (w, h) = (760., 560.);
-        let sidebar_w = 168.;
+        let (w, h) = (760., 580.);
+        let sidebar_w = 172.;
         let content_w = w - sidebar_w;
-        let inner_w = content_w - 80.;
+        let cw = content_w - 64.; // 524pt
         let window = window_unified(c.mtm(), "AI Translate 设置", w, h, false, true);
         let view = window.contentView().unwrap();
         let mtm = c.mtm();
@@ -172,11 +221,22 @@ impl Settings {
             0.,
         );
         let sbv = sidebar.contentView().unwrap();
+        divider(&view, rect(sidebar_w, 0., 1., h));
+
+        let ver_foot = label_styled(
+            &sbv,
+            "AI Translate · 0.2.4",
+            rect(12., 16., sidebar_w - 24., 16.),
+            11.,
+            unsafe { NSFontWeightRegular },
+            &NSColor::tertiaryLabelColor(),
+        );
+        ver_foot.setAlignment(NSTextAlignment::Center);
 
         // 右侧内容底
         let content_bg = box_view(
             &view,
-            rect(sidebar_w, 0., content_w, h),
+            rect(sidebar_w + 1., 0., content_w - 1., h),
             0.,
             &settings_content_color(),
             None,
@@ -187,11 +247,11 @@ impl Settings {
         let mut nav = Vec::new();
         let mut pages = Vec::new();
         for (index, (_, title, symbol)) in PAGES.iter().enumerate() {
-            let y = h - 44. - 40. * (index as f64 + 1.);
+            let y = h - 50. - 40. * (index as f64 + 1.);
             let row_bg = box_view(
                 &sbv,
-                rect(0., y, sidebar_w, 40.),
-                0.,
+                rect(10., y + 2., sidebar_w - 20., 36.),
+                8.,
                 &NSColor::clearColor(),
                 None,
                 0.,
@@ -200,26 +260,25 @@ impl Settings {
             let icon = icon_view(
                 &rv,
                 symbol,
-                15.,
-                unsafe { NSFontWeightRegular },
-                &NSColor::labelColor(),
-                rect(20., 11., 20., 18.),
+                14.5,
+                unsafe { NSFontWeightMedium },
+                &NSColor::secondaryLabelColor(),
+                rect(12., 9., 18., 18.),
             );
             let lbl = label_styled(
                 &rv,
                 title,
-                rect(50., 11., 104., 18.),
-                14.,
+                rect(38., 9., 104., 18.),
+                13.5,
                 unsafe { NSFontWeightRegular },
                 &NSColor::labelColor(),
             );
-            // 透明点击按钮铺满整行
             let hit = unsafe {
                 NSButton::buttonWithTitle_target_action(&s(""), Some(c), Some(sel!(action:)), mtm)
             };
             hit.setBordered(false);
             hit.setTag(GENERAL + index as isize);
-            hit.setFrame(rect(0., 0., sidebar_w, 40.));
+            hit.setFrame(rect(0., 0., sidebar_w - 20., 36.));
             rv.addSubview(&hit);
             nav.push(NavRow {
                 bg: row_bg,
@@ -227,17 +286,16 @@ impl Settings {
                 title: lbl,
             });
 
-            let page = NSView::initWithFrame(mtm.alloc(), rect(0., 0., content_w, h));
+            let page = NSView::initWithFrame(mtm.alloc(), rect(0., 0., content_w - 1., h));
             page.setHidden(index != 0);
             cbv.addSubview(&page);
             pages.push(page);
         }
 
-        // 底部全局状态提示条（位于右侧内容区左下角）
         let status = label_styled(
             &cbv,
             "",
-            rect(40., 14., inner_w, 18.),
+            rect(32., 14., cw, 18.),
             12.,
             unsafe { NSFontWeightRegular },
             &NSColor::secondaryLabelColor(),
@@ -247,177 +305,206 @@ impl Settings {
         // 页 0：通用
         // =====================================================================
         let general = &pages[0];
-        section_title(general, "翻译", h - 72., inner_w);
+        page_heading(general, "通用", h);
+
+        group_label(general, "翻译", 494., cw);
+        let c1 = section_card(general, 408., cw, 78.);
+        let v1 = c1.contentView().unwrap();
         label_styled(
-            general,
+            &v1,
             "默认翻译成",
-            rect(40., h - 114., 220., 20.),
-            14.,
-            unsafe { NSFontWeightRegular },
+            rect(18., 44., 260., 19.),
+            13.5,
+            unsafe { NSFontWeightMedium },
             &NSColor::labelColor(),
         );
         wrapping_label(
-            general,
-            "翻译窗口和划词翻译默认使用该语言；在窗口、卡片里临时换的不改这里",
-            rect(40., h - 150., 360., 32.),
+            &v1,
+            "翻译窗口与划词默认使用该语言，窗口内临时切换不改这里",
+            rect(18., 12., 360., 28.),
             12.,
             &NSColor::secondaryLabelColor(),
         );
-        let (_, language_popup) = pill_language_popup(
-            general,
-            c,
-            TARGET,
-            rect(content_w - 140., h - 122., 100., 28.),
-            false,
-        );
+        let (_, language_popup) =
+            pill_language_popup(&v1, c, TARGET, rect(cw - 122., 25., 104., 28.), false);
         language_popup.selectItemAtIndex(language - 1);
 
-        section_title(general, "启动", h - 208., inner_w);
+        group_label(general, "启动", 374., cw);
+        let c2 = section_card(general, 294., cw, 72.);
+        let v2 = c2.contentView().unwrap();
         label_styled(
-            general,
+            &v2,
             "登录时自动打开 AI Translate",
-            rect(40., h - 252., 300., 20.),
-            14.,
-            unsafe { NSFontWeightRegular },
+            rect(18., 38., 340., 19.),
+            13.5,
+            unsafe { NSFontWeightMedium },
             &NSColor::labelColor(),
         );
         let login_caption = wrapping_label(
-            general,
-            "",
-            rect(40., h - 284., 380., 28.),
+            &v2,
+            "登录后自动常驻菜单栏，按快捷键即可随时划词翻译",
+            rect(18., 12., 390., 20.),
             12.,
             &NSColor::secondaryLabelColor(),
         );
-        let login = NSSwitch::initWithFrame(mtm.alloc(), rect(content_w - 78., h - 254., 38., 22.));
+        let login = NSSwitch::initWithFrame(mtm.alloc(), rect(cw - 58., 25., 38., 22.));
         unsafe {
             login.setTarget(Some(c));
             login.setAction(Some(sel!(action:)));
         }
         login.setTag(LOGIN);
         login.setEnabled(false);
-        general.addSubview(&login);
+        v2.addSubview(&login);
 
-        section_title(general, "命令行", h - 336., inner_w);
+        group_label(general, "命令行", 260., cw);
+        let c3 = section_card(general, 174., cw, 78.);
+        let v3 = c3.contentView().unwrap();
         label_styled(
-            general,
+            &v3,
             "命令行工具 ait",
-            rect(40., h - 378., 220., 20.),
-            14.,
-            unsafe { NSFontWeightRegular },
+            rect(18., 44., 260., 19.),
+            13.5,
+            unsafe { NSFontWeightMedium },
             &NSColor::labelColor(),
         );
         wrapping_label(
-            general,
-            "在终端中使用 ait 翻译文本、Markdown 和字幕；安装到 ~/.local/bin/ait，直接使用 App 自带的运行环境",
-            rect(40., h - 418., 390., 36.),
+            &v3,
+            "安装到 ~/.local/bin/ait，在终端翻译文本、Markdown 和 SRT 字幕",
+            rect(18., 12., 386., 28.),
             12.,
             &NSColor::secondaryLabelColor(),
         );
         let (_, cli_btn) = soft_button(
-            general,
+            &v3,
             c,
             "安装",
             INSTALL_CLI,
-            rect(content_w - 114., h - 388., 74., 28.),
+            rect(cw - 92., 25., 74., 28.),
             false,
         );
-        cli_btn.setEnabled(defaults.is_some() && Host::cli_path().is_some());
+        set_soft_button_enabled(&cli_btn, defaults.is_some() && Host::cli_path().is_some());
 
         // =====================================================================
         // 页 1：快捷键
         // =====================================================================
         let shortcuts_page = &pages[1];
-        section_title(shortcuts_page, "全局快捷键", h - 72., inner_w);
+        page_heading(shortcuts_page, "快捷键", h);
+
+        group_label(shortcuts_page, "全局快捷键", 494., cw);
+        let sc = section_card(shortcuts_page, 372., cw, 114.);
+        let sv = sc.contentView().unwrap();
         let mut s_btns = Vec::new();
         let mut s_boxes = Vec::new();
-        for (i, (title, fallback, tag, reset_tag)) in [
-            ("划词翻译", "⌥D", KEY1, RESET_KEY1),
-            ("打开翻译窗口", "⌥A", KEY2, RESET_KEY2),
+        for (i, (title, sub, fallback, tag, reset_tag)) in [
+            (
+                "划词翻译",
+                "在任意应用选中文字后弹出译文卡片",
+                "⌥D",
+                KEY1,
+                RESET_KEY1,
+            ),
+            (
+                "打开翻译窗口",
+                "唤起主窗口进行多段文本或文件翻译",
+                "⌥A",
+                KEY2,
+                RESET_KEY2,
+            ),
         ]
         .into_iter()
         .enumerate()
         {
-            let row_y = h - 122. - 54. * i as f64;
-            if i > 0 {
-                divider(shortcuts_page, rect(40., row_y + 38., inner_w, 1.));
+            let row_bottom = if i == 0 { 57. } else { 0. };
+            if i == 1 {
+                divider(&sv, rect(18., 57., cw - 36., 1.));
             }
             label_styled(
-                shortcuts_page,
+                &sv,
                 title,
-                rect(40., row_y + 4., 200., 20.),
-                14.,
-                unsafe { NSFontWeightRegular },
+                rect(18., row_bottom + 29., 220., 19.),
+                13.5,
+                unsafe { NSFontWeightMedium },
                 &NSColor::labelColor(),
             );
-            let (sbox, sbtn) = soft_button(
-                shortcuts_page,
+            label_styled(
+                &sv,
+                sub,
+                rect(18., row_bottom + 10., 260., 16.),
+                12.,
+                unsafe { NSFontWeightRegular },
+                &NSColor::secondaryLabelColor(),
+            );
+            let (sbox, sbtn) = keycap_button(
+                &sv,
                 c,
                 fallback,
                 tag,
-                rect(content_w - 246., row_y, 112., 28.),
-                false,
+                rect(cw - 210., row_bottom + 14., 104., 28.),
             );
-            sbtn.setEnabled(defaults.is_some());
+            set_soft_button_enabled(&sbtn, defaults.is_some());
             let (_, rbtn) = soft_button(
-                shortcuts_page,
+                &sv,
                 c,
                 "恢复默认",
                 reset_tag,
-                rect(content_w - 124., row_y, 84., 28.),
+                rect(cw - 98., row_bottom + 14., 80., 28.),
                 false,
             );
-            rbtn.setEnabled(defaults.is_some());
+            set_soft_button_enabled(&rbtn, defaults.is_some());
             s_boxes.push(sbox);
             s_btns.push(sbtn);
         }
-        wrapping_label(
+        label_styled(
             shortcuts_page,
-            "点组合键后按下新的组合键，按 Esc 取消，按 Delete 清空。需包含 ⌃ 或 ⌥。",
-            rect(40., h - 224., inner_w, 30.),
+            "点击组合键后按下新的快捷键，按 Esc 取消、Delete 清空，需包含 ⌃ 或 ⌥。",
+            rect(36., 346., cw, 18.),
             12.,
+            unsafe { NSFontWeightRegular },
             &NSColor::secondaryLabelColor(),
         );
 
-        section_title(shortcuts_page, "权限", h - 278., inner_w);
+        group_label(shortcuts_page, "系统权限", 306., cw);
+        let axc = section_card(shortcuts_page, 212., cw, 86.);
+        let axv = axc.contentView().unwrap();
         label_styled(
-            shortcuts_page,
+            &axv,
             "辅助功能",
-            rect(40., h - 320., 160., 20.),
-            14.,
-            unsafe { NSFontWeightRegular },
+            rect(18., 52., 180., 19.),
+            13.5,
+            unsafe { NSFontWeightMedium },
             &NSColor::labelColor(),
         );
         wrapping_label(
-            shortcuts_page,
-            "划词翻译需读取其他 App 中选中的文字，仅在按下快捷键时读取一次，且只传给本机翻译服务，不记录。打开翻译窗口不需要此权限。",
-            rect(40., h - 374., 360., 48.),
+            &axv,
+            "划词翻译仅在按下快捷键时读取一次选中文字，只发给本机服务，不记录。",
+            rect(18., 14., 360., 34.),
             12.,
             &NSColor::secondaryLabelColor(),
         );
         if system::trusted() {
             icon_view(
-                shortcuts_page,
+                &axv,
                 "checkmark.circle.fill",
                 14.,
-                unsafe { NSFontWeightRegular },
+                unsafe { NSFontWeightMedium },
                 &NSColor::systemGreenColor(),
-                rect(content_w - 102., h - 318., 16., 16.),
+                rect(cw - 84., 35., 16., 16.),
             );
             label_styled(
-                shortcuts_page,
-                "已打开",
-                rect(content_w - 82., h - 320., 50., 18.),
+                &axv,
+                "已授权",
+                rect(cw - 64., 34., 48., 18.),
                 13.,
-                unsafe { NSFontWeightRegular },
+                unsafe { NSFontWeightMedium },
                 &NSColor::systemGreenColor(),
             );
         } else {
             soft_button(
-                shortcuts_page,
+                &axv,
                 c,
                 "打开系统设置",
                 OPEN_AX,
-                rect(content_w - 146., h - 326., 106., 28.),
+                rect(cw - 124., 29., 106., 28.),
                 true,
             );
         }
@@ -426,319 +513,275 @@ impl Settings {
         // 页 2：术语表
         // =====================================================================
         let glossary_page = &pages[2];
-        section_title(glossary_page, "我的术语", h - 72., inner_w);
-        let ed_box = box_view(
-            glossary_page,
-            rect(40., h - 280., inner_w, 186.),
-            8.,
-            &card_bg_color(),
-            Some(&card_border_color()),
-            1.,
-        );
+        page_heading(glossary_page, "术语表", h);
+
+        group_label(glossary_page, "我的术语（与插件、命令行共用）", 494., cw);
+        let gc = section_card(glossary_page, 250., cw, 236.);
+        let gv = gc.contentView().unwrap();
         let glossary = Editor::new(
-            &ed_box.contentView().unwrap(),
-            rect(4., 4., inner_w - 8., 178.),
+            &gv,
+            rect(8., 50., cw - 16., 180.),
             true,
-            13.,
-            3.,
+            13.5,
+            4.,
             NSColor::labelColor(),
         );
         glossary
             .scroll
             .setAutoresizingMask(Mask::ViewWidthSizable | Mask::ViewHeightSizable);
+        divider(&gv, rect(0., 46., cw, 1.));
+        label_styled(
+            &gv,
+            "每行一条 原文=译文，以 # 开头为注释",
+            rect(18., 14., 300., 18.),
+            12.,
+            unsafe { NSFontWeightRegular },
+            &NSColor::secondaryLabelColor(),
+        );
         soft_button(
-            glossary_page,
+            &gv,
             c,
             "重新读取",
             RELOAD,
-            rect(content_w - 208., h - 320., 84., 28.),
+            rect(cw - 182., 9., 82., 28.),
             false,
         );
-        soft_button(
-            glossary_page,
-            c,
-            "保存",
-            SAVE,
-            rect(content_w - 114., h - 320., 74., 28.),
-            true,
-        );
-        wrapping_label(
-            glossary_page,
-            "每行一条「原文=译文」，以 # 开头的行是注释。术语表保存在本机 aitd 中，插件、命令行和桌面应用共用。",
-            rect(40., h - 366., inner_w, 34.),
-            12.,
-            &NSColor::secondaryLabelColor(),
-        );
+        soft_button(&gv, c, "保存", SAVE, rect(cw - 90., 9., 72., 28.), true);
 
-        section_title(glossary_page, "内置术语", h - 414., inner_w);
-        wrapping_label(
+        group_label(
             glossary_page,
-            "mockup=设计稿  ·  single source of truth=单一事实来源\nsequence transduction=序列转导  ·  under the hood=底层\n始终生效；若自定义了相同的原文，以你的设置为准。",
-            rect(40., h - 492., inner_w, 60.),
-            12.,
-            &NSColor::secondaryLabelColor(),
+            "内置术语（始终生效，自定义同名项优先）",
+            216.,
+            cw,
         );
+        let bc = section_card(glossary_page, 72., cw, 136.);
+        let bv = bc.contentView().unwrap();
+        for (i, (src_term, dst_term)) in [
+            ("mockup", "设计稿"),
+            ("single source of truth", "单一事实来源"),
+            ("sequence transduction", "序列转导"),
+            ("under the hood", "底层"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row_y = 136. - 34. * (i as f64 + 1.);
+            if i > 0 {
+                divider(&bv, rect(18., row_y + 34., cw - 36., 1.));
+            }
+            label_styled(
+                &bv,
+                src_term,
+                rect(18., row_y + 8., 280., 18.),
+                13.,
+                unsafe { NSFontWeightRegular },
+                &NSColor::labelColor(),
+            );
+            let dst = label_styled(
+                &bv,
+                dst_term,
+                rect(cw - 180., row_y + 8., 162., 18.),
+                13.,
+                unsafe { NSFontWeightRegular },
+                &NSColor::secondaryLabelColor(),
+            );
+            dst.setAlignment(NSTextAlignment::Right);
+        }
 
         // =====================================================================
-        // 页 3：翻译服务（精确对齐 docs/images/desktop-service.png）
+        // 页 3：翻译服务
         // =====================================================================
         let service = &pages[3];
-        section_title(service, "本机翻译服务 aitd", h - 72., inner_w);
+        page_heading(service, "翻译服务", h);
 
-        // 行 1：状态
+        group_label(service, "本机服务 aitd", 494., cw);
+        let svc = section_card(service, 276., cw, 210.);
+        let svv = svc.contentView().unwrap();
+
         label_styled(
-            service,
+            &svv,
             "状态",
-            rect(40., h - 116., 120., 20.),
-            14.,
+            rect(18., 180., 120., 19.),
+            13.5,
             unsafe { NSFontWeightRegular },
             &NSColor::labelColor(),
         );
-        let service_dot = status_dot(
-            service,
-            content_w - 104.,
-            h - 110.,
-            8.,
-            &NSColor::systemGreenColor(),
-        );
+        let service_dot = status_dot(&svv, cw - 78., 186., 8., &NSColor::systemGreenColor());
         let service_status = label_styled(
-            service,
+            &svv,
             "检查中…",
-            rect(content_w - 92., h - 116., 52., 20.),
-            13.,
-            unsafe { NSFontWeightRegular },
+            rect(cw - 66., 180., 48., 19.),
+            13.5,
+            unsafe { NSFontWeightMedium },
             &NSColor::labelColor(),
         );
         service_status.setAlignment(NSTextAlignment::Right);
-        divider(service, rect(40., h - 132., inner_w, 1.));
+        divider(&svv, rect(18., 169., cw - 36., 1.));
 
-        // 行 2：模型
         label_styled(
-            service,
+            &svv,
             "模型",
-            rect(40., h - 166., 120., 20.),
-            14.,
+            rect(18., 139., 120., 19.),
+            13.5,
             unsafe { NSFontWeightRegular },
             &NSColor::labelColor(),
         );
         let service_model = label_styled(
-            service,
+            &svv,
             "Index-Translate-2B",
-            rect(200., h - 166., content_w - 240., 20.),
-            13.,
+            rect(180., 139., cw - 198., 19.),
+            13.5,
             unsafe { NSFontWeightRegular },
             &NSColor::secondaryLabelColor(),
         );
         service_model.setAlignment(NSTextAlignment::Right);
         service_model.setSelectable(true);
-        divider(service, rect(40., h - 182., inner_w, 1.));
+        divider(&svv, rect(18., 128., cw - 36., 1.));
 
-        // 行 3：版本
         label_styled(
-            service,
+            &svv,
             "版本",
-            rect(40., h - 216., 120., 20.),
-            14.,
+            rect(18., 98., 120., 19.),
+            13.5,
             unsafe { NSFontWeightRegular },
             &NSColor::labelColor(),
         );
         let service_version = label_styled(
-            service,
+            &svv,
             "aitd 0.2.4",
-            rect(200., h - 216., content_w - 240., 20.),
-            13.,
+            rect(180., 98., cw - 198., 19.),
+            13.5,
             unsafe { NSFontWeightRegular },
             &NSColor::secondaryLabelColor(),
         );
         service_version.setAlignment(NSTextAlignment::Right);
         service_version.setSelectable(true);
-        divider(service, rect(40., h - 232., inner_w, 1.));
+        divider(&svv, rect(18., 87., cw - 36., 1.));
 
-        // 行 4：缓存和队列
         label_styled(
-            service,
+            &svv,
             "缓存和队列",
-            rect(40., h - 266., 120., 20.),
-            14.,
+            rect(18., 57., 120., 19.),
+            13.5,
             unsafe { NSFontWeightRegular },
             &NSColor::labelColor(),
         );
         let service_cache = label_styled(
-            service,
+            &svv,
             "缓存 0 条 · 排队 0，进行中 0",
-            rect(180., h - 266., content_w - 220., 20.),
-            13.,
+            rect(160., 57., cw - 178., 19.),
+            13.5,
             unsafe { NSFontWeightRegular },
             &NSColor::secondaryLabelColor(),
         );
         service_cache.setAlignment(NSTextAlignment::Right);
-        divider(service, rect(40., h - 282., inner_w, 1.));
+        divider(&svv, rect(0., 46., cw, 1.));
 
-        // 按钮行：刷新 + 重启翻译服务
         soft_button(
-            service,
+            &svv,
             c,
             "刷新",
             REFRESH_SERVICE,
-            rect(content_w - 224., h - 322., 64., 28.),
+            rect(cw - 198., 9., 64., 28.),
             false,
         );
         soft_button(
-            service,
+            &svv,
             c,
             "重启翻译服务",
             RESTART,
-            rect(content_w - 150., h - 322., 110., 28.),
+            rect(cw - 124., 9., 106., 28.),
             false,
         );
 
-        // 分组 2：Chrome 插件连接
-        section_title(service, "Chrome 插件连接", h - 374., inner_w);
+        group_label(service, "Chrome / Edge 插件连接", 242., cw);
+        let plc = section_card(service, 114., cw, 120.);
+        let plv = plc.contentView().unwrap();
         label_styled(
-            service,
-            "本机翻译服务地址",
-            rect(40., h - 418., 160., 20.),
-            14.,
+            &plv,
+            "服务地址",
+            rect(18., 80., 120., 19.),
+            13.5,
             unsafe { NSFontWeightRegular },
             &NSColor::labelColor(),
         );
         let address = label_styled(
-            service,
+            &plv,
             "http://127.0.0.1:8790",
-            rect(200., h - 418., content_w - 340., 20.),
-            13.,
+            rect(150., 80., cw - 260., 19.),
+            13.5,
             unsafe { NSFontWeightRegular },
             &NSColor::secondaryLabelColor(),
         );
         address.setAlignment(NSTextAlignment::Right);
         address.setSelectable(true);
         soft_button(
-            service,
+            &plv,
             c,
             "复制地址",
             COPY_URL,
-            rect(content_w - 128., h - 422., 88., 28.),
+            rect(cw - 102., 76., 84., 28.),
             false,
         );
-        divider(service, rect(40., h - 434., inner_w, 1.));
+        divider(&plv, rect(18., 62., cw - 36., 1.));
 
         label_styled(
-            service,
-            "密钥",
-            rect(40., h - 466., 120., 20.),
-            14.,
+            &plv,
+            "连接密钥",
+            rect(18., 31., 120., 19.),
+            13.5,
             unsafe { NSFontWeightRegular },
             &NSColor::labelColor(),
         );
         label_styled(
-            service,
-            "存在本机，这里不显示",
-            rect(40., h - 486., 200., 16.),
+            &plv,
+            "保存在本机，这里不显示",
+            rect(18., 11., 240., 16.),
             12.,
             unsafe { NSFontWeightRegular },
             &NSColor::secondaryLabelColor(),
         );
         soft_button(
-            service,
+            &plv,
             c,
             "复制密钥",
             COPY_KEY,
-            rect(content_w - 128., h - 476., 88., 28.),
+            rect(cw - 102., 17., 84., 28.),
             false,
         );
+
         wrapping_label(
             service,
-            "• 本机翻译服务地址：与上方一致即可，无需修改。若 8790 端口被占用，App 会自动换端口。\n• 密钥：粘贴此处复制的密钥。密钥仅供本机插件使用，请勿外传。",
-            rect(40., h - 544., inner_w, 46.),
-            11.5,
-            &NSColor::secondaryLabelColor(),
-        );
-
-        // =====================================================================
-        // 页 4：模型
-        // =====================================================================
-        let model = &pages[4];
-        section_title(model, "本机模型", h - 72., inner_w);
-        let current = label_styled(
-            model,
-            "当前模型 · 正在读取…",
-            rect(40., h - 114., inner_w, 20.),
-            14.,
-            unsafe { NSFontWeightMedium },
-            &NSColor::labelColor(),
-        );
-        let local = popup(model, c, LOCAL, rect(40., h - 156., 280., 28.));
-        soft_button(
-            model,
-            c,
-            "设为当前",
-            SWITCH,
-            rect(334., h - 156., 96., 28.),
-            true,
-        );
-        soft_button(
-            model,
-            c,
-            "删除…",
-            DELETE,
-            rect(440., h - 156., 112., 28.),
-            false,
-        );
-
-        section_title(model, "下载新版本", h - 214., inner_w);
-        label_styled(
-            model,
-            "下载地址",
-            rect(40., h - 256., 80., 20.),
-            13.,
-            unsafe { NSFontWeightRegular },
-            &NSColor::secondaryLabelColor(),
-        );
-        let endpoint = defaults
-            .and_then(|d| d.stringForKey(&s("modelEndpoint")))
-            .map_or("https://huggingface.co".to_owned(), |v| v.to_string());
-        let mirror = input_field(model, &endpoint, rect(120., h - 260., 318., 26.));
-        soft_button(
-            model,
-            c,
-            "获取列表",
-            LIST,
-            rect(448., h - 261., 104., 28.),
-            false,
-        );
-        let remote = popup(model, c, LOCAL, rect(40., h - 308., 280., 28.));
-        soft_button(
-            model,
-            c,
-            "下载 / 继续",
-            DOWNLOAD,
-            rect(334., h - 308., 116., 28.),
-            true,
-        );
-        let (_, stop_btn) = soft_button(
-            model,
-            c,
-            "暂停",
-            STOP,
-            rect(460., h - 308., 92., 28.),
-            false,
-        );
-        stop_btn.setEnabled(false);
-        wrapping_label(
-            model,
-            "支持 Range 断点续传，文件下载完毕后自动校验 SHA-256。访问不了 Hugging Face 时可填写镜像地址（如 https://hf-mirror.com）。",
-            rect(40., h - 364., inner_w, 40.),
+            "• 服务地址与插件设置保持一致即可；若 8790 被占用，App 会自动换端口。\n• 密钥仅供本机浏览器插件验证使用，请勿外传。",
+            rect(36., 64., cw - 8., 40.),
             12.,
             &NSColor::secondaryLabelColor(),
         );
 
         // =====================================================================
-        // 页 5：关于（内嵌在设置第 6 项，对齐 AboutWindow.swift）
+        // 页 4：模型（可滚动详细列表，对齐老版本 ModelsPage.swift）
+        // =====================================================================
+        let model_page = &pages[4];
+        let models_scroll =
+            NSScrollView::initWithFrame(mtm.alloc(), rect(0., 36., content_w - 1., h - 36.));
+        models_scroll.setHasVerticalScroller(true);
+        models_scroll.setBorderType(NSBorderType::NoBorder);
+        models_scroll.setDrawsBackground(false);
+        let models_doc = flipped_view(mtm, rect(0., 0., content_w - 1., h - 36.));
+        models_scroll.setDocumentView(Some(&models_doc));
+        model_page.addSubview(&models_scroll);
+
+        let mirror_value = defaults
+            .and_then(|d| d.stringForKey(&s("modelEndpoint")))
+            .map_or("https://huggingface.co".to_owned(), |v| v.to_string());
+
+        // =====================================================================
+        // 页 5：关于（内嵌在设置第 6 项）
         // =====================================================================
         let about_page = &pages[5];
-        build_about_content(about_page, content_w, h);
+        build_about_content(about_page, content_w - 1., h);
 
-        let settings = Self {
+        let mut settings = Self {
             window,
             nav,
             pages,
@@ -758,20 +801,580 @@ impl Settings {
             recording: None,
             glossary,
             loaded: None,
-            mirror,
-            local,
-            remote,
-            current,
-            models: Value::Null,
+            models_scroll,
+            models_doc,
+            mirror_value,
+            mirror_input: None,
+            local_models: Value::Null,
+            remote_models: None,
+            remote_error: None,
+            model_rows: Vec::new(),
+            downloading: None,
+            switching: None,
+            remote_job: Job::default(),
             job: Job::default(),
             operation: 0,
         };
         settings.select(GENERAL);
+        settings.rebuild_models_ui();
         settings.set_buttons();
         if defaults.is_some() {
             settings.refresh_login();
         }
         settings
+    }
+
+    // MARK: 模型列表合成与动态渲染（对齐 ModelsPage.swift + Models.swift）
+
+    fn read_partials() -> BTreeMap<String, u64> {
+        let mut map = BTreeMap::new();
+        let dir = runtime::home().join("models");
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if let Some(quant) = name
+                    .strip_prefix("Index-Translate-2B.")
+                    .and_then(|s| s.strip_suffix(".gguf.part"))
+                    && download::valid_quant(quant)
+                    && let Ok(meta) = entry.metadata()
+                    && meta.len() > 0
+                {
+                    map.insert(quant.to_owned(), meta.len());
+                }
+            }
+        }
+        map
+    }
+
+    fn rebuild_models_ui(&mut self) {
+        let Some(controller) = self.controller.load() else {
+            return;
+        };
+        if let Some(input) = &self.mirror_input {
+            let current_text = input.stringValue().to_string();
+            if !current_text.trim().is_empty() {
+                self.mirror_value = current_text;
+            }
+        }
+        // 合并本机已下载 + 远程版本 + .part 断点文件
+        let partials = Self::read_partials();
+        let current_quant = self.local_models["current"].as_str().unwrap_or("");
+        let pinned = self.local_models["pinned"].as_bool().unwrap_or(false);
+        let mut by_quant: BTreeMap<String, ModelEntry> = BTreeMap::new();
+
+        if let Some(remote) = &self.remote_models {
+            for item in remote {
+                if let (Some(q), Some(sz)) = (item["quant"].as_str(), item["size"].as_u64()) {
+                    by_quant.insert(
+                        q.to_owned(),
+                        ModelEntry {
+                            quant: q.to_owned(),
+                            size: sz,
+                            installed: false,
+                            in_use: false,
+                            partial: partials.get(q).copied().unwrap_or(0),
+                        },
+                    );
+                }
+            }
+        }
+        for item in self.local_models["models"].as_array().into_iter().flatten() {
+            if let Some(q) = item["quant"].as_str().filter(|q| download::valid_quant(q)) {
+                let sz = item["size"].as_u64().unwrap_or(0);
+                let entry = by_quant.entry(q.to_owned()).or_insert_with(|| ModelEntry {
+                    quant: q.to_owned(),
+                    size: sz,
+                    installed: true,
+                    in_use: false,
+                    partial: 0,
+                });
+                entry.installed = true;
+                if sz > 0 {
+                    entry.size = sz;
+                }
+                entry.in_use = q == current_quant;
+            }
+        }
+
+        let mut installed: Vec<ModelEntry> =
+            by_quant.values().filter(|m| m.installed).cloned().collect();
+        installed.sort_by_key(|m| (usize::from(!m.in_use), m.size));
+
+        let mut downloadable: Vec<ModelEntry> = by_quant
+            .values()
+            .filter(|m| !m.installed)
+            .cloned()
+            .collect();
+        downloadable.sort_by_key(|m| m.size);
+
+        self.model_rows.clear();
+        let installed_start = 0;
+        self.model_rows.extend(installed.iter().cloned());
+        let download_start = self.model_rows.len();
+        self.model_rows.extend(downloadable.iter().cloned());
+
+        // 清空旧子视图并按 FlippedView 顶部向下坐标系重新构建
+        let doc_view: &NSView = &self.models_doc;
+        let old_subs: Vec<Retained<NSView>> = doc_view.subviews().iter().collect();
+        for sub in old_subs {
+            sub.removeFromSuperview();
+        }
+
+        let content_w = self.models_scroll.frame().size.width;
+        let cw = content_w - 64.; // 524pt
+        let mut y = 26.;
+
+        // 页面标题
+        label_styled(
+            doc_view,
+            "模型",
+            rect(32., y, 200., 26.),
+            18.,
+            unsafe { NSFontWeightSemibold },
+            &NSColor::labelColor(),
+        );
+        y += 40.;
+
+        // =====================================================================
+        // 分组 1：本机的版本
+        // =====================================================================
+        label_styled(
+            doc_view,
+            "本机的版本",
+            rect(36., y, cw, 16.),
+            12.,
+            unsafe { NSFontWeightSemibold },
+            &NSColor::secondaryLabelColor(),
+        );
+        y += 22.;
+
+        if pinned {
+            let banner = box_view(
+                doc_view,
+                rect(32., y, cw, 52.),
+                10.,
+                &NSColor::systemOrangeColor().colorWithAlphaComponent(0.11),
+                None,
+                0.,
+            );
+            let bv = banner.contentView().unwrap();
+            icon_view(
+                &bv,
+                "lock.fill",
+                13.,
+                unsafe { NSFontWeightSemibold },
+                &NSColor::systemOrangeColor(),
+                rect(14., 18., 16., 16.),
+            );
+            label_styled(
+                &bv,
+                &format!(
+                    "当前版本由环境变量 AIT_QUANT 固定为 {current_quant}，去掉后重启服务才可切换。"
+                ),
+                rect(36., 16., cw - 50., 19.),
+                12.,
+                unsafe { NSFontWeightMedium },
+                &NSColor::labelColor(),
+            );
+            y += 62.;
+        }
+
+        let row_h = 60.;
+        let inst_h = if installed.is_empty() {
+            54.
+        } else {
+            installed.len() as f64 * row_h
+        };
+        let inst_card = box_view(
+            doc_view,
+            rect(32., y, cw, inst_h),
+            12.,
+            &card_bg_color(),
+            Some(&card_border_color()),
+            1.,
+        );
+        let iv = inst_card.contentView().unwrap();
+        if installed.is_empty() {
+            let hint = if self.local_models.is_null() {
+                "正在读取本机模型…"
+            } else {
+                "本机还没有模型文件，请在下方选择一个版本下载"
+            };
+            label_styled(
+                &iv,
+                hint,
+                rect(18., 17., cw - 36., 20.),
+                13.,
+                unsafe { NSFontWeightRegular },
+                &NSColor::secondaryLabelColor(),
+            );
+        } else {
+            for (idx, item) in installed.iter().enumerate() {
+                let global_i = installed_start + idx;
+                // NSBox contentView 内部仍是标准坐标（y=0 在底部），按从上到下换算
+                let top_y = inst_h - (idx as f64 + 1.) * row_h;
+                if idx > 0 {
+                    divider(&iv, rect(18., top_y + row_h, cw - 36., 1.));
+                }
+                self.render_model_row(&iv, &controller, item, global_i, top_y, cw, pinned);
+            }
+        }
+        y += inst_h + 8.;
+
+        wrapping_label(
+            doc_view,
+            "切换时等当前段落翻译完，一般只需几秒；插件、命令行和桌面应用会同步切换，重启后依然保留。",
+            rect(36., y, cw - 8., 34.),
+            12.,
+            &NSColor::secondaryLabelColor(),
+        );
+        y += 46.;
+
+        // =====================================================================
+        // 分组 2：可以下载
+        // =====================================================================
+        label_styled(
+            doc_view,
+            "可以下载（Index-Translate-2B · GGUF）",
+            rect(36., y, cw, 16.),
+            12.,
+            unsafe { NSFontWeightSemibold },
+            &NSColor::secondaryLabelColor(),
+        );
+        y += 22.;
+
+        let dl_h = if downloadable.is_empty() {
+            54.
+        } else {
+            downloadable.len() as f64 * row_h
+        };
+        let dl_card = box_view(
+            doc_view,
+            rect(32., y, cw, dl_h),
+            12.,
+            &card_bg_color(),
+            Some(&card_border_color()),
+            1.,
+        );
+        let dv = dl_card.contentView().unwrap();
+        if downloadable.is_empty() {
+            let hint = if self.remote_job.running() {
+                "正在从下载地址读取可用版本列表…"
+            } else if let Some(err) = &self.remote_error {
+                err.as_str()
+            } else if self.remote_models.is_some() {
+                "所有可用版本均已下载到本机"
+            } else {
+                "点击下方「应用并刷新」获取可下载版本列表"
+            };
+            let color = if self.remote_error.is_some() {
+                NSColor::systemRedColor()
+            } else {
+                NSColor::secondaryLabelColor()
+            };
+            label_styled(
+                &dv,
+                hint,
+                rect(18., 17., cw - 36., 20.),
+                13.,
+                unsafe { NSFontWeightRegular },
+                &color,
+            );
+        } else {
+            for (idx, item) in downloadable.iter().enumerate() {
+                let global_i = download_start + idx;
+                let top_y = dl_h - (idx as f64 + 1.) * row_h;
+                if idx > 0 {
+                    divider(&dv, rect(18., top_y + row_h, cw - 36., 1.));
+                }
+                self.render_model_row(&dv, &controller, item, global_i, top_y, cw, pinned);
+            }
+        }
+        y += dl_h + 8.;
+
+        wrapping_label(
+            doc_view,
+            "目前仅 Q8_0 和 Q4_K_M 经过译文质量评测（盲评结果持平）；模型文件越小，速度越快、内存越少，但质量可能下降。一次下载一个，暂停后可从断点继续。",
+            rect(36., y, cw - 8., 46.),
+            12.,
+            &NSColor::secondaryLabelColor(),
+        );
+        y += 58.;
+
+        // =====================================================================
+        // 分组 3：下载设置
+        // =====================================================================
+        label_styled(
+            doc_view,
+            "下载设置",
+            rect(36., y, cw, 16.),
+            12.,
+            unsafe { NSFontWeightSemibold },
+            &NSColor::secondaryLabelColor(),
+        );
+        y += 22.;
+
+        let cfg_h = 108.;
+        let cfg_card = box_view(
+            doc_view,
+            rect(32., y, cw, cfg_h),
+            12.,
+            &card_bg_color(),
+            Some(&card_border_color()),
+            1.,
+        );
+        let cv = cfg_card.contentView().unwrap();
+        // NSBox contentView 内 y=0 在底部，上方行是「下载地址」，下方行是「本机剩余空间」
+        label_styled(
+            &cv,
+            "下载地址",
+            rect(18., 72., 70., 19.),
+            13.5,
+            unsafe { NSFontWeightRegular },
+            &NSColor::labelColor(),
+        );
+        let mirror = styled_input(&cv, &self.mirror_value, rect(92., 67., cw - 216., 30.));
+        self.mirror_input = Some(mirror);
+        let (_, apply_btn) = soft_button(
+            &cv,
+            &controller,
+            "应用并刷新",
+            APPLY_MIRROR,
+            rect(cw - 114., 68., 96., 28.),
+            false,
+        );
+        set_soft_button_enabled(&apply_btn, !self.remote_job.running());
+        divider(&cv, rect(18., 54., cw - 36., 1.));
+
+        let free_bytes = free_disk_bytes(&runtime::home())
+            .or_else(|| std::env::home_dir().and_then(|p| free_disk_bytes(&p)));
+        let low_space = free_bytes.is_some_and(|b| b < 3_000_000_000);
+        label_styled(
+            &cv,
+            "本机剩余空间",
+            rect(18., 18., 140., 19.),
+            13.5,
+            unsafe { NSFontWeightRegular },
+            &NSColor::labelColor(),
+        );
+        let free_text = match free_bytes {
+            Some(b) if low_space => format!("{}（空间偏紧，建议保留 3 GB 以上）", format_bytes(b)),
+            Some(b) => format_bytes(b),
+            None => "—".into(),
+        };
+        let free_color = if low_space {
+            NSColor::systemOrangeColor()
+        } else {
+            NSColor::secondaryLabelColor()
+        };
+        let free_lbl = label_styled(
+            &cv,
+            &free_text,
+            rect(160., 18., cw - 178., 19.),
+            13.,
+            unsafe { NSFontWeightRegular },
+            &free_color,
+        );
+        free_lbl.setAlignment(NSTextAlignment::Right);
+        y += cfg_h + 8.;
+
+        wrapping_label(
+            doc_view,
+            "从 Hugging Face（IndexTeam/Index-Translate-2B-GGUF）下载，遵循系统代理，下载完成后自动校验 SHA-256，不发送翻译内容。无法访问时可填镜像地址（如 https://hf-mirror.com）。",
+            rect(36., y, cw - 8., 46.),
+            12.,
+            &NSColor::secondaryLabelColor(),
+        );
+        y += 62.;
+
+        let min_h = self.models_scroll.frame().size.height;
+        self.models_doc
+            .setFrame(rect(0., 0., content_w - 1., y.max(min_h)));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_model_row(
+        &self,
+        parent: &NSView,
+        c: &Controller,
+        item: &ModelEntry,
+        row_idx: usize,
+        bottom_y: f64,
+        cw: f64,
+        pinned: bool,
+    ) {
+        // 左侧：量化版本名 + 简明说明
+        label_styled(
+            parent,
+            &item.quant,
+            rect(18., bottom_y + 32., 200., 19.),
+            13.5,
+            unsafe { NSFontWeightMedium },
+            &NSColor::labelColor(),
+        );
+        label_styled(
+            parent,
+            quant_note(&item.quant),
+            rect(18., bottom_y + 11., 290., 17.),
+            12.,
+            unsafe { NSFontWeightRegular },
+            &NSColor::secondaryLabelColor(),
+        );
+
+        // 中右：精确文件体积
+        let size_str = if item.size > 0 {
+            format_bytes(item.size)
+        } else {
+            "—".into()
+        };
+        let size_lbl = label_styled(
+            parent,
+            &size_str,
+            rect(cw - 208., bottom_y + 21., 72., 18.),
+            12.5,
+            unsafe { NSFontWeightRegular },
+            &NSColor::secondaryLabelColor(),
+        );
+        size_lbl.setAlignment(NSTextAlignment::Right);
+
+        // 最右侧：按状态显示清晰操作（无模糊禁用按钮）
+        let is_switching = self.switching.as_deref() == Some(item.quant.as_str());
+        let busy_switch = self.switching.is_some();
+        let active_dl = self.downloading.as_ref();
+
+        if is_switching {
+            let lbl = label_styled(
+                parent,
+                "切换中…",
+                rect(cw - 118., bottom_y + 21., 100., 18.),
+                12.5,
+                unsafe { NSFontWeightMedium },
+                &brand_text_color(),
+            );
+            lbl.setAlignment(NSTextAlignment::Right);
+            return;
+        }
+
+        if item.installed {
+            if item.in_use {
+                icon_view(
+                    parent,
+                    "checkmark.circle.fill",
+                    14.,
+                    unsafe { NSFontWeightMedium },
+                    &NSColor::systemGreenColor(),
+                    rect(cw - 84., bottom_y + 22., 16., 16.),
+                );
+                label_styled(
+                    parent,
+                    "正在用",
+                    rect(cw - 64., bottom_y + 21., 48., 18.),
+                    13.,
+                    unsafe { NSFontWeightMedium },
+                    &NSColor::systemGreenColor(),
+                );
+            } else {
+                let (_, use_btn) = soft_button(
+                    parent,
+                    c,
+                    "设为当前",
+                    MODEL_USE_BASE + row_idx as isize,
+                    rect(cw - 128., bottom_y + 16., 78., 28.),
+                    true,
+                );
+                set_soft_button_enabled(&use_btn, !busy_switch && !pinned);
+                let del_btn = icon_button(
+                    parent,
+                    c,
+                    "trash",
+                    MODEL_DEL_BASE + row_idx as isize,
+                    rect(cw - 44., bottom_y + 16., 28., 28.),
+                    13.5,
+                    unsafe { NSFontWeightRegular },
+                    &NSColor::secondaryLabelColor(),
+                );
+                del_btn.setToolTip(Some(&s("删除这个版本的文件")));
+                del_btn.setEnabled(!busy_switch);
+            }
+        } else if let Some((dl_quant, done, total)) = active_dl
+            && dl_quant == &item.quant
+        {
+            let pct = if *total > 0 {
+                ((*done as f64 / *total as f64) * 100.0).min(100.0) as u64
+            } else {
+                0
+            };
+            let pct_lbl = label_styled(
+                parent,
+                &format!("{pct}%"),
+                rect(cw - 134., bottom_y + 21., 52., 18.),
+                12.5,
+                unsafe { NSFontWeightMedium },
+                &brand_text_color(),
+            );
+            pct_lbl.setAlignment(NSTextAlignment::Right);
+            soft_button(
+                parent,
+                c,
+                "暂停",
+                MODEL_STOP,
+                rect(cw - 76., bottom_y + 16., 58., 28.),
+                false,
+            );
+        } else if item.partial > 0 {
+            let pct = if item.size > 0 {
+                ((item.partial as f64 / item.size as f64) * 100.0).min(99.0) as u64
+            } else {
+                0
+            };
+            let (_, cont_btn) = soft_button(
+                parent,
+                c,
+                &format!("继续 {pct}%"),
+                MODEL_DL_BASE + row_idx as isize,
+                rect(cw - 128., bottom_y + 16., 78., 28.),
+                true,
+            );
+            set_soft_button_enabled(&cont_btn, active_dl.is_none());
+            let del_btn = icon_button(
+                parent,
+                c,
+                "trash",
+                MODEL_DEL_BASE + row_idx as isize,
+                rect(cw - 44., bottom_y + 16., 28., 28.),
+                13.5,
+                unsafe { NSFontWeightRegular },
+                &NSColor::secondaryLabelColor(),
+            );
+            del_btn.setToolTip(Some(&s("删掉下到一半的文件")));
+            del_btn.setEnabled(active_dl.is_none());
+        } else {
+            let recommended = item.quant == "Q4_K_M";
+            let (_, dl_btn) = soft_button(
+                parent,
+                c,
+                "下载",
+                MODEL_DL_BASE + row_idx as isize,
+                rect(cw - 92., bottom_y + 16., 74., 28.),
+                recommended,
+            );
+            set_soft_button_enabled(&dl_btn, active_dl.is_none());
+        }
+    }
+
+    fn fetch_remote_models(&mut self, rt: &Runtime) {
+        if let Some(input) = &self.mirror_input {
+            let text = input.stringValue().to_string();
+            if !text.trim().is_empty() {
+                self.mirror_value = text.trim().to_owned();
+            }
+        }
+        let endpoint = self.mirror_value.clone();
+        self.remote_error = None;
+        self.remote_job.start(rt, |_| async move {
+            Ok(Event::RemoteModels(download::list(&endpoint).await))
+        });
+        self.rebuild_models_ui();
     }
 
     pub fn update_service_status(&self, status: &Value) {
@@ -818,7 +1421,7 @@ impl Settings {
         let tip = match state {
             None => "将 AI Translate 安装到 ~/Applications 后才能设置",
             Some(2) => "请在「系统设置 → 通用 → 登录项」中允许 AI Translate",
-            _ => "",
+            _ => "登录后自动常驻菜单栏，按快捷键即可随时划词翻译",
         };
         self.login_caption.setStringValue(&s(tip));
     }
@@ -839,15 +1442,20 @@ impl Settings {
                 NSColor::clearColor()
             };
             row.bg.setFillColor(&bg);
-            let fg = if selected {
+            let icon_fg = if selected {
+                NSColor::whiteColor()
+            } else {
+                NSColor::secondaryLabelColor()
+            };
+            let title_fg = if selected {
                 NSColor::whiteColor()
             } else {
                 NSColor::labelColor()
             };
-            row.icon.setContentTintColor(Some(&fg));
-            row.title.setTextColor(Some(&fg));
+            row.icon.setContentTintColor(Some(&icon_fg));
+            row.title.setTextColor(Some(&title_fg));
             row.title.setFont(Some(&NSFont::systemFontOfSize_weight(
-                14.,
+                13.5,
                 if selected {
                     unsafe { NSFontWeightMedium }
                 } else {
@@ -867,21 +1475,32 @@ impl Settings {
             .unwrap_or_default();
         self.select(GENERAL + index as isize);
         for shortcut in &self.shortcuts {
-            shortcut.setEnabled(true);
+            set_soft_button_enabled(shortcut, true);
         }
         self.address.setStringValue(&s("http://127.0.0.1:8790"));
         self.update_service_status(&json!({
             "version": "0.2.4",
             "model": {"state": "ready", "quant": "Q8_0"},
             "queue": {"pending": 0, "active": 0},
-            "cache": {"entries": 16}
+            "cache": {"entries": 6116}
         }));
         self.glossary.set("open source=开源\nlocal model=本地模型");
         self.loaded = Some(self.glossary.get());
-        self.update_models(
-            json!({"current":"Q8_0","models":[{"quant":"Q8_0","size":2200000000u64}]}),
-        );
-        self.remote.addItemWithTitle(&s("Q4_K_M"));
+        self.local_models = json!({
+            "current": "Q8_0",
+            "models": [
+                {"quant": "Q8_0", "size": 2_050_000_000u64},
+                {"quant": "Q4_K_M", "size": 1_312_164_352u64}
+            ]
+        });
+        self.remote_models = Some(vec![
+            json!({"quant": "IQ4_XS", "size": 1_070_000_000u64}),
+            json!({"quant": "Q4_K_M", "size": 1_312_164_352u64}),
+            json!({"quant": "Q5_K_M", "size": 1_480_000_000u64}),
+            json!({"quant": "Q6_K", "size": 1_650_000_000u64}),
+            json!({"quant": "Q8_0", "size": 2_050_000_000u64}),
+        ]);
+        self.rebuild_models_ui();
         self.set_buttons();
         &self.window
     }
@@ -902,8 +1521,15 @@ impl Settings {
     pub fn show(&mut self, rt: &Runtime, host: Option<&Host>, page: isize) {
         self.select(page);
         show(&self.window);
-        if !self.job.running() && (page == MODELS || page == GLOSSARY && self.loaded.is_none()) {
-            self.action(page, rt, host, None);
+        if page == MODELS {
+            if !self.job.running() {
+                self.action(MODELS, rt, host, None);
+            }
+            if self.remote_models.is_none() && !self.remote_job.running() {
+                self.fetch_remote_models(rt);
+            }
+        } else if !self.job.running() && page == GLOSSARY && self.loaded.is_none() {
+            self.action(GLOSSARY, rt, host, None);
         }
     }
 
@@ -932,6 +1558,7 @@ impl Settings {
         } {
             self.recording = Some((index, token));
             self.shortcut_boxes[index].setFillColor(&brand_color());
+            self.shortcut_boxes[index].setBorderColor(&brand_color());
             set_soft_button_title(&self.shortcuts[index], "按下组合键…", true);
             self.message("按 ⌃ 或 ⌥ 加按键，Delete 停用，Esc 取消。");
         }
@@ -945,7 +1572,8 @@ impl Settings {
             let title = system::stored_combo(defaults, index)
                 .as_ref()
                 .map_or("未设置".to_owned(), shortcut_title);
-            self.shortcut_boxes[index].setFillColor(&soft_btn_bg_color());
+            self.shortcut_boxes[index].setFillColor(&keycap_bg_color());
+            self.shortcut_boxes[index].setBorderColor(&keycap_border_color());
             set_soft_button_title(&self.shortcuts[index], &title, false);
             self.message("");
         }
@@ -1015,25 +1643,6 @@ impl Settings {
         }
     }
 
-    fn update_models(&mut self, value: Value) {
-        self.local.removeAllItems();
-        for item in value["models"].as_array().into_iter().flatten() {
-            if let Some(name) = item["quant"].as_str().filter(|q| download::valid_quant(q)) {
-                self.local.addItemWithTitle(&s(name));
-            }
-        }
-        let current = value["current"].as_str().unwrap_or("");
-        self.local.selectItemWithTitle(&s(current));
-        let message = if self.local.numberOfItems() == 0 {
-            "尚未下载模型".into()
-        } else {
-            format!("当前使用 · Index-Translate-2B {current}")
-        };
-        self.current.setStringValue(&s(&message));
-        self.models = value;
-        self.set_buttons();
-    }
-
     fn enable(&self, tag: isize, enabled: bool) {
         if let Some(button) = self
             .window
@@ -1048,18 +1657,8 @@ impl Settings {
 
     fn set_buttons(&self) {
         let ready = !self.job.running();
-        let selected = self.local.titleOfSelectedItem().map(|v| v.to_string());
-        let other = selected.is_some() && selected.as_deref() != self.models["current"].as_str();
-        self.enable(
-            SWITCH,
-            ready && other && !self.models["pinned"].as_bool().unwrap_or(false),
-        );
-        self.enable(DELETE, ready && other);
         self.enable(SAVE, ready && self.loaded.is_some());
         self.enable(RELOAD, ready);
-        self.enable(LIST, ready);
-        self.enable(DOWNLOAD, ready && self.remote.numberOfItems() > 0);
-        self.enable(STOP, !ready && self.operation == DOWNLOAD);
     }
 
     pub fn action(
@@ -1077,7 +1676,14 @@ impl Settings {
             if tag == GENERAL && defaults.is_some() {
                 self.refresh_login();
             }
-            if tag != MODELS && (tag != GLOSSARY || self.loaded.is_some()) {
+            if tag == MODELS {
+                if self.remote_models.is_none() && !self.remote_job.running() {
+                    self.fetch_remote_models(rt);
+                }
+                if self.job.running() {
+                    return;
+                }
+            } else if tag != GLOSSARY || self.loaded.is_some() {
                 return;
             }
         }
@@ -1108,10 +1714,6 @@ impl Settings {
             self.refresh_login();
             return;
         }
-        if tag == LOCAL {
-            self.set_buttons();
-            return;
-        }
         if matches!(tag, KEY1 | KEY2) {
             if let Some(defaults) = defaults {
                 self.record((tag - KEY1) as usize, defaults);
@@ -1119,20 +1721,138 @@ impl Settings {
             return;
         }
         if matches!(tag, RESET_KEY1 | RESET_KEY2) {
-            if let Some(defaults) = defaults
-                && let Some(c) = self.controller.load()
-            {
-                // 延迟到外层 Ui::action 处理，避免借用冲突
-                let _ = (c, defaults);
-            }
             return;
         }
-        if tag == STOP && self.operation == DOWNLOAD {
+        if tag == APPLY_MIRROR {
+            if let Some(input) = &self.mirror_input {
+                let text = input.stringValue().to_string().trim().to_owned();
+                if !text.is_empty() {
+                    self.mirror_value = text.clone();
+                    if let Some(d) = defaults {
+                        unsafe {
+                            d.setObject_forKey(Some(&s(&text)), &s("modelEndpoint"));
+                        }
+                    }
+                }
+            }
+            self.fetch_remote_models(rt);
+            return;
+        }
+        if tag == MODEL_STOP && self.downloading.is_some() {
             self.job.cancel();
-            self.message("下载已暂停，点击「下载 / 继续」恢复。");
+            self.downloading = None;
+            self.message("下载已暂停，可随时从断点继续。");
+            self.rebuild_models_ui();
             self.set_buttons();
             return;
         }
+        if (MODEL_DL_BASE..MODEL_STOP).contains(&tag) {
+            if self.job.running() {
+                return;
+            }
+            let idx = (tag - MODEL_DL_BASE) as usize;
+            let Some(item) = self.model_rows.get(idx).cloned() else {
+                return;
+            };
+            let endpoint = self.mirror_value.clone();
+            let name = item.quant.clone();
+            self.downloading = Some((name.clone(), item.partial, item.size));
+            self.operation = tag;
+            self.job.start(rt, |tx| async move {
+                download::download(&endpoint, &runtime::home(), &name, tx).await?;
+                Ok(Event::Downloaded(name))
+            });
+            self.message(&format!("正在下载 {}…", item.quant));
+            self.rebuild_models_ui();
+            self.set_buttons();
+            return;
+        }
+        if (MODEL_DEL_BASE..MODEL_DL_BASE).contains(&tag) {
+            let idx = (tag - MODEL_DEL_BASE) as usize;
+            let Some(item) = self.model_rows.get(idx).cloned() else {
+                return;
+            };
+            if !item.installed && item.partial > 0 {
+                let alert = NSAlert::new(self.window.mtm());
+                alert.setMessageText(&s(&format!("删掉 {} 下到一半的文件？", item.quant)));
+                alert.setInformativeText(&s("删掉后需要从头下载。"));
+                alert.addButtonWithTitle(&s("取消"));
+                alert.addButtonWithTitle(&s("删除"));
+                if alert.runModal() == NSAlertSecondButtonReturn {
+                    let part = runtime::home()
+                        .join("models")
+                        .join(format!("Index-Translate-2B.{}.gguf.part", item.quant));
+                    let _ = std::fs::remove_file(part);
+                    self.rebuild_models_ui();
+                }
+                return;
+            }
+            if self.job.running() || item.in_use {
+                return;
+            }
+            let Some(host) = host else {
+                self.message("本机服务未连接");
+                return;
+            };
+            let alert = NSAlert::new(self.window.mtm());
+            alert.setMessageText(&s(&format!("删除 {}？", item.quant)));
+            alert.setInformativeText(&s(&format!(
+                "会删掉 {} 的模型文件，以后要用需重新下载。",
+                format_bytes(item.size)
+            )));
+            alert.addButtonWithTitle(&s("取消"));
+            alert.addButtonWithTitle(&s("删除"));
+            if alert.runModal() != NSAlertSecondButtonReturn {
+                return;
+            }
+            let client = host.client.clone();
+            let name = item.quant;
+            self.operation = tag;
+            self.job.start(rt, |_| async move {
+                client
+                    .call(Method::DELETE, &format!("/api/models/{name}"), None)
+                    .await
+                    .map(Event::Models)
+            });
+            self.message("正在删除模型…");
+            self.set_buttons();
+            return;
+        }
+        if (MODEL_USE_BASE..MODEL_DEL_BASE).contains(&tag) {
+            if self.job.running() {
+                return;
+            }
+            let idx = (tag - MODEL_USE_BASE) as usize;
+            let Some(item) = self.model_rows.get(idx).cloned() else {
+                return;
+            };
+            if item.in_use || self.local_models["pinned"].as_bool().unwrap_or(false) {
+                return;
+            }
+            let Some(host) = host else {
+                self.message("本机服务未连接");
+                return;
+            };
+            let client = host.client.clone();
+            let name = item.quant.clone();
+            self.switching = Some(name.clone());
+            self.operation = tag;
+            self.job.start(rt, |_| async move {
+                client
+                    .call(
+                        Method::PUT,
+                        "/api/models/current",
+                        Some(json!({"quant": name})),
+                    )
+                    .await
+                    .map(Event::Models)
+            });
+            self.message(&format!("正在切换到 {}…", item.quant));
+            self.rebuild_models_ui();
+            self.set_buttons();
+            return;
+        }
+
         if self.job.running() || tag == TARGET {
             return;
         }
@@ -1141,7 +1861,6 @@ impl Settings {
             return;
         };
         let client = host.client.clone();
-        let endpoint = self.mirror.stringValue().to_string();
         self.operation = tag;
         match tag {
             COPY_URL => {
@@ -1207,62 +1926,6 @@ impl Settings {
                     .await
                     .map(Event::Models)
             }),
-            LIST => {
-                self.remote.removeAllItems();
-                if let Some(d) = defaults {
-                    unsafe {
-                        d.setObject_forKey(Some(&s(&endpoint)), &s("modelEndpoint"));
-                    }
-                }
-                self.job.start(rt, |_| async move {
-                    download::list(&endpoint)
-                        .await
-                        .map(|list| Event::Models(Value::Array(list)))
-                });
-            }
-            DOWNLOAD => {
-                let Some(name) = self.remote.titleOfSelectedItem().map(|v| v.to_string()) else {
-                    return;
-                };
-                self.job.start(rt, |tx| async move {
-                    download::download(&endpoint, &runtime::home(), &name, tx).await?;
-                    Ok(Event::Downloaded(name))
-                });
-            }
-            SWITCH | DELETE => {
-                let Some(name) = self.local.titleOfSelectedItem().map(|v| v.to_string()) else {
-                    return;
-                };
-                if !download::valid_quant(&name) || self.models["current"] == name {
-                    return;
-                }
-                if tag == DELETE {
-                    let alert = NSAlert::new(self.window.mtm());
-                    alert.setMessageText(&s(&format!("删除模型 {name}？")));
-                    alert.setInformativeText(&s("删除后，需要重新下载才能使用这个版本。"));
-                    alert.addButtonWithTitle(&s("取消"));
-                    alert.addButtonWithTitle(&s("删除"));
-                    if alert.runModal() != NSAlertSecondButtonReturn {
-                        return;
-                    }
-                }
-                self.job.start(rt, |_| async move {
-                    if tag == SWITCH {
-                        client
-                            .call(
-                                Method::PUT,
-                                "/api/models/current",
-                                Some(json!({"quant":name})),
-                            )
-                            .await
-                    } else {
-                        client
-                            .call(Method::DELETE, &format!("/api/models/{name}"), None)
-                            .await
-                    }
-                    .map(Event::Models)
-                });
-            }
             _ => return,
         }
         self.message("处理中…");
@@ -1289,6 +1952,24 @@ impl Settings {
         {
             self.cancel_recording(defaults);
         }
+        while let Some(event) = self.remote_job.receive() {
+            if let Event::RemoteModels(result) = event {
+                match result {
+                    Ok(list) => {
+                        self.remote_models = Some(list);
+                        self.remote_error = None;
+                    }
+                    Err(e) => {
+                        self.remote_error = Some(e);
+                    }
+                }
+                self.rebuild_models_ui();
+            }
+        }
+        let mut last_pct: Option<u64> = self
+            .downloading
+            .as_ref()
+            .map(|(_, d, t)| (*d * 100).checked_div(*t).unwrap_or(0));
         while let Some(event) = self.job.receive() {
             match event {
                 Event::Glossary(value) => {
@@ -1300,28 +1981,44 @@ impl Settings {
                     self.loaded = Some(self.glossary.get());
                     self.message("术语表已保存");
                 }
-                Event::Models(value) if self.operation == LIST => {
-                    for model in value.as_array().into_iter().flatten() {
-                        if let Some(name) = model["quant"].as_str() {
-                            self.remote.addItemWithTitle(&s(name));
-                        }
-                    }
-                    self.message("选择一个版本下载");
-                }
                 Event::Models(value) => {
-                    self.update_models(value);
+                    self.local_models = value;
+                    self.switching = None;
+                    self.rebuild_models_ui();
                     self.message("");
                 }
                 Event::Downloaded(name) => {
+                    self.downloading = None;
+                    self.message(&format!("{name} 已下载并校验通过"));
                     self.action(MODELS, rt, host, None);
-                    self.message(&format!("{name} 已下载"));
                 }
-                Event::DownloadProgress(done, total) => self.message(&format!(
-                    "已下载 {:.1} / {:.1} MB",
-                    done as f64 / 1e6,
-                    total as f64 / 1e6
-                )),
-                Event::Failed(error) => self.message(&error),
+                Event::DownloadProgress(done, total) => {
+                    let info = if let Some((q, d, t)) = &mut self.downloading {
+                        *d = done;
+                        *t = total;
+                        Some(q.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(q) = info {
+                        let pct = (done * 100).checked_div(total).unwrap_or(0);
+                        self.message(&format!(
+                            "正在下载 {q}：{pct}%（{} / {}）",
+                            format_bytes(done),
+                            format_bytes(total)
+                        ));
+                        if last_pct != Some(pct) {
+                            last_pct = Some(pct);
+                            self.rebuild_models_ui();
+                        }
+                    }
+                }
+                Event::Failed(error) => {
+                    self.downloading = None;
+                    self.switching = None;
+                    self.rebuild_models_ui();
+                    self.message(&error);
+                }
                 _ => {}
             }
             if !self.job.running() {
@@ -1342,58 +2039,98 @@ impl Drop for Settings {
     }
 }
 
+/// 关于页内容（设置第 6 页与独立关于窗口共用）：柔和品牌底座图标 + 产品名 + 极简 3 行信息卡 + 底部署名
 pub fn build_about_content(parent: &NSView, width: f64, height: f64) {
     let mtm = parent.mtm();
-    let center_y = height / 2.;
-    let icon_img = app_icon_image(mtm);
-    let icon = NSImageView::initWithFrame(
-        mtm.alloc(),
-        rect((width - 92.) / 2., center_y + 22., 92., 92.),
+    let card_w = (width - 56.).min(372.);
+    let card_x = (width - card_w) / 2.;
+    let block_h = 316.;
+    let base_y = ((height - block_h) / 2.).max(44.);
+
+    let halo = box_view(
+        parent,
+        rect((width - 102.) / 2., base_y + 214., 102., 102.),
+        26.,
+        &brand_soft_color(),
+        None,
+        0.,
     );
+    let icon_img = app_icon_image(mtm);
+    let icon = NSImageView::initWithFrame(mtm.alloc(), rect(10., 10., 82., 82.));
     icon.setImage(Some(&icon_img));
     icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-    parent.addSubview(&icon);
+    halo.contentView().unwrap().addSubview(&icon);
 
     let title = label_styled(
         parent,
         "AI Translate",
-        rect(20., center_y - 12., width - 40., 26.),
-        20.,
-        unsafe { NSFontWeightSemibold },
+        rect(24., base_y + 174., width - 48., 30.),
+        22.,
+        unsafe { NSFontWeightBold },
         &NSColor::labelColor(),
     );
     title.setAlignment(NSTextAlignment::Center);
     title.setSelectable(true);
 
-    let version = label_styled(
-        parent,
-        "V0.2.4 · Build 9",
-        rect(20., center_y - 36., width - 40., 18.),
-        12.,
-        unsafe { NSFontWeightRegular },
-        &NSColor::secondaryLabelColor(),
-    );
-    version.setAlignment(NSTextAlignment::Center);
-    version.setSelectable(true);
-
     let desc = label_styled(
         parent,
         "本地模型离线翻译，内容不出本机",
-        rect(20., center_y - 68., width - 40., 18.),
-        12.,
+        rect(24., base_y + 148., width - 48., 19.),
+        13.,
         unsafe { NSFontWeightRegular },
         &NSColor::secondaryLabelColor(),
     );
     desc.setAlignment(NSTextAlignment::Center);
     desc.setSelectable(true);
 
+    let info_card = box_view(
+        parent,
+        rect(card_x, base_y + 12., card_w, 118.),
+        12.,
+        &card_bg_color(),
+        Some(&card_border_color()),
+        1.,
+    );
+    let iv = info_card.contentView().unwrap();
+    for (i, (k, v)) in [
+        ("版本", "V0.2.4 (Build 9)"),
+        ("模型引擎", "Index-Translate-2B · llama.cpp"),
+        ("运行方式", "Rust 原生 · Apple Silicon 离线"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row_y = 118. - 39.3 * (i as f64 + 1.);
+        if i > 0 {
+            divider(&iv, rect(16., row_y + 39.3, card_w - 32., 1.));
+        }
+        label_styled(
+            &iv,
+            k,
+            rect(16., row_y + 10., 68., 18.),
+            13.,
+            unsafe { NSFontWeightRegular },
+            &NSColor::secondaryLabelColor(),
+        );
+        let val = label_styled(
+            &iv,
+            v,
+            rect(88., row_y + 10., card_w - 104., 18.),
+            13.,
+            unsafe { NSFontWeightMedium },
+            &NSColor::labelColor(),
+        );
+        val.setAlignment(NSTextAlignment::Right);
+        val.setSelectable(true);
+    }
+
     let credit = label_styled(
         parent,
-        "Made by ListenerGao",
-        rect(20., 24., width - 40., 18.),
-        13.,
+        "Made by ListenerGao · MIT License",
+        rect(24., 18., width - 48., 18.),
+        12.,
         unsafe { NSFontWeightMedium },
-        &NSColor::secondaryLabelColor(),
+        &NSColor::tertiaryLabelColor(),
     );
     credit.setAlignment(NSTextAlignment::Center);
     credit.setSelectable(true);

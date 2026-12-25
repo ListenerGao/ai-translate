@@ -182,11 +182,19 @@ fn show(window: &NSWindow) {
     NSApplication::sharedApplication(window.mtm()).activate();
 }
 
-/// 关于独立窗口（300×292，对齐 AboutWindow.swift）
+/// 关于独立窗口（392×392，对齐设置内嵌关于页）
 fn about_window(c: &Controller) -> Retained<NSWindow> {
-    let window = window_unified(c.mtm(), "关于 AI Translate", 300., 292., false, true);
+    let window = window_unified(c.mtm(), "关于 AI Translate", 392., 392., false, true);
     let view = window.contentView().unwrap();
-    settings::build_about_content(&view, 300., 292.);
+    let bg = box_view(
+        &view,
+        rect(0., 0., 392., 392.),
+        0.,
+        &settings_content_color(),
+        None,
+        0.,
+    );
+    settings::build_about_content(&bg.contentView().unwrap(), 392., 392.);
     window
 }
 
@@ -246,7 +254,7 @@ fn guide_window(c: &Controller) -> Retained<NSWindow> {
         rect(24., 24., 210., 22.),
         12.,
         unsafe { NSFontWeightRegular },
-        &brand_color(),
+        &brand_text_color(),
         NSTextAlignment::Left,
     );
     soft_button(
@@ -431,7 +439,8 @@ impl Ui {
                     self.settings.handle_reset(tag, keys, defaults);
                 }
             }
-            settings::GENERAL..=settings::LAST => {
+            settings::GENERAL..=settings::LAST
+            | settings::MODEL_ROW_START..=settings::MODEL_ROW_END => {
                 self.settings
                     .action(tag, &self.rt, self.host.as_ref(), self.defaults.as_deref())
             }

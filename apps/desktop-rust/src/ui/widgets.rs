@@ -21,6 +21,10 @@ pub fn brand_color() -> Retained<NSColor> {
     rgb(0x2852C8, 1.0)
 }
 
+pub fn brand_text_color() -> Retained<NSColor> {
+    dynamic_color(0x2852C8, 0x7AA2FF)
+}
+
 pub fn paragraph_highlight_color() -> Retained<NSColor> {
     rgb(0x2852C8, 0.14)
 }
@@ -62,15 +66,15 @@ pub fn dynamic_alpha(
 }
 
 pub fn settings_sidebar_color() -> Retained<NSColor> {
-    dynamic_color(0xEDEDED, 0x2B2B2B)
+    dynamic_color(0xECEEF2, 0x20232A)
 }
 
 pub fn settings_content_color() -> Retained<NSColor> {
-    dynamic_color(0xF9F9F9, 0x1F1F1F)
+    dynamic_color(0xF5F6F8, 0x181A1F)
 }
 
 pub fn card_bg_color() -> Retained<NSColor> {
-    dynamic_color(0xFFFFFF, 0x1F2227)
+    dynamic_color(0xFFFFFF, 0x22252C)
 }
 
 pub fn result_card_bg_color() -> Retained<NSColor> {
@@ -79,11 +83,23 @@ pub fn result_card_bg_color() -> Retained<NSColor> {
 }
 
 pub fn card_line_color() -> Retained<NSColor> {
-    dynamic_color(0xE5E7EB, 0x33373E)
+    dynamic_color(0xE6E8EE, 0x31353F)
 }
 
 pub fn card_border_color() -> Retained<NSColor> {
-    dynamic_alpha(0x000000, 0.08, 0xFFFFFF, 0.10)
+    dynamic_alpha(0x000000, 0.08, 0xFFFFFF, 0.09)
+}
+
+pub fn brand_soft_color() -> Retained<NSColor> {
+    dynamic_alpha(0x2852C8, 0.09, 0x5B86FF, 0.16)
+}
+
+pub fn keycap_bg_color() -> Retained<NSColor> {
+    dynamic_color(0xF3F4F6, 0x2B2F38)
+}
+
+pub fn keycap_border_color() -> Retained<NSColor> {
+    dynamic_color(0xD8DCE5, 0x3D424E)
 }
 
 pub fn pill_bg_color() -> Retained<NSColor> {
@@ -91,7 +107,19 @@ pub fn pill_bg_color() -> Retained<NSColor> {
 }
 
 pub fn soft_btn_bg_color() -> Retained<NSColor> {
-    dynamic_alpha(0x000000, 0.07, 0xFFFFFF, 0.10)
+    dynamic_color(0xE8EBF0, 0x303540)
+}
+
+pub fn disabled_btn_bg_color() -> Retained<NSColor> {
+    dynamic_color(0xF0F2F5, 0x262A32)
+}
+
+pub fn disabled_btn_border_color() -> Retained<NSColor> {
+    dynamic_color(0xE2E5EC, 0x353A45)
+}
+
+pub fn disabled_btn_text_color() -> Retained<NSColor> {
+    dynamic_color(0x9097A5, 0x6F7685)
 }
 
 pub fn group_fill_color() -> Retained<NSColor> {
@@ -404,7 +432,7 @@ pub fn attributed(
     }
 }
 
-/// 柔和圆角按钮（对齐旧版 SoftButtonStyle：7pt 圆角，浅灰底或品牌蓝底白字）
+/// 柔和圆角按钮（对齐旧版 SoftButtonStyle：7pt 圆角，浅灰底或品牌蓝底白字；禁用态清晰可读不糊）
 pub fn soft_button(
     parent: &NSView,
     controller: &Controller,
@@ -425,9 +453,26 @@ pub fn soft_button(
     };
     let container = box_view(parent, frame, 7., &bg, None, 0.);
     let inner = container.contentView().unwrap();
+    let title_lbl = label_styled(
+        &inner,
+        title,
+        rect(
+            4.,
+            (frame.size.height - 17.) / 2.,
+            frame.size.width - 8.,
+            17.,
+        ),
+        13.,
+        unsafe { NSFontWeightMedium },
+        &fg,
+    );
+    title_lbl.setAlignment(NSTextAlignment::Center);
+    title_lbl.setTag(if prominent { 9011 } else { 9010 });
+    title_lbl
+        .setAutoresizingMask(Mask::ViewWidthSizable | Mask::ViewMinYMargin | Mask::ViewMaxYMargin);
     let btn = unsafe {
         NSButton::buttonWithTitle_target_action(
-            &s(title),
+            &s(""),
             Some(controller),
             Some(sel!(action:)),
             parent.mtm(),
@@ -437,15 +482,20 @@ pub fn soft_button(
     btn.setTag(tag);
     btn.setFrame(rect(0., 0., frame.size.width, frame.size.height));
     btn.setAutoresizingMask(Mask::ViewWidthSizable | Mask::ViewHeightSizable);
-    btn.setAttributedTitle(&attributed(
-        title,
-        13.,
-        unsafe { NSFontWeightMedium },
-        &fg,
-        NSTextAlignment::Center,
-    ));
     inner.addSubview(&btn);
     (container, btn)
+}
+
+fn find_soft_label(inner: &NSView) -> Option<(Retained<NSTextField>, isize)> {
+    for tag in [9011, 9010, 9012] {
+        if let Some(lbl) = inner
+            .viewWithTag(tag)
+            .and_then(|v| v.downcast::<NSTextField>().ok())
+        {
+            return Some((lbl, tag));
+        }
+    }
+    None
 }
 
 pub fn set_soft_button_title(btn: &NSButton, title: &str, prominent: bool) {
@@ -454,6 +504,13 @@ pub fn set_soft_button_title(btn: &NSButton, title: &str, prominent: bool) {
     } else {
         NSColor::labelColor()
     };
+    if let Some(inner) = unsafe { btn.superview() }
+        && let Some((lbl, _)) = find_soft_label(&inner)
+    {
+        lbl.setStringValue(&s(title));
+        lbl.setTextColor(Some(&fg));
+        return;
+    }
     btn.setAttributedTitle(&attributed(
         title,
         13.,
@@ -465,11 +522,39 @@ pub fn set_soft_button_title(btn: &NSButton, title: &str, prominent: bool) {
 
 pub fn set_soft_button_enabled(btn: &NSButton, enabled: bool) {
     btn.setEnabled(enabled);
-    if let Some(container) = unsafe { btn.superview().and_then(|v| v.superview()) }
-        && let Ok(box_v) = container.downcast::<NSBox>()
+    if let Some(inner) = unsafe { btn.superview() }
+        && let Some(container) =
+            unsafe { inner.superview() }.and_then(|v| v.downcast::<NSBox>().ok())
+        && let Some((lbl, style_tag)) = find_soft_label(&inner)
     {
-        box_v.setWantsLayer(true);
-        box_v.setAlphaValue(if enabled { 1.0 } else { 0.45 });
+        let prominent = style_tag == 9011;
+        let is_keycap = style_tag == 9012;
+        if enabled {
+            if is_keycap {
+                container.setFillColor(&keycap_bg_color());
+                container.setBorderColor(&keycap_border_color());
+                container.setBorderWidth(1.);
+            } else {
+                let bg = if prominent {
+                    brand_color()
+                } else {
+                    soft_btn_bg_color()
+                };
+                container.setFillColor(&bg);
+                container.setBorderWidth(0.);
+            }
+            let fg = if prominent {
+                NSColor::whiteColor()
+            } else {
+                NSColor::labelColor()
+            };
+            lbl.setTextColor(Some(&fg));
+        } else {
+            container.setFillColor(&disabled_btn_bg_color());
+            container.setBorderColor(&disabled_btn_border_color());
+            container.setBorderWidth(1.);
+            lbl.setTextColor(Some(&disabled_btn_text_color()));
+        }
     }
 }
 
@@ -534,20 +619,118 @@ pub fn icon_button(
     btn
 }
 
-pub fn popup(
-    view: &NSView,
+define_class!(
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ()]
+    pub struct FlippedView;
+    unsafe impl NSObjectProtocol for FlippedView {}
+    impl FlippedView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+    }
+);
+
+pub fn flipped_view(mtm: MainThreadMarker, frame: NSRect) -> Retained<FlippedView> {
+    let alloc = FlippedView::alloc(mtm).set_ivars(());
+    unsafe { msg_send![super(alloc), initWithFrame: frame] }
+}
+
+/// 现代圆角文本输入框（无原生尖角硬边框，对齐设置页卡片风格）
+pub fn styled_input(parent: &NSView, value: &str, frame: NSRect) -> Retained<NSTextField> {
+    let container = box_view(
+        parent,
+        frame,
+        7.,
+        &card_bg_color(),
+        Some(&keycap_border_color()),
+        1.,
+    );
+    let inner = container.contentView().unwrap();
+    let field = NSTextField::initWithFrame(
+        parent.mtm().alloc(),
+        rect(8., 4., frame.size.width - 16., frame.size.height - 8.),
+    );
+    field.setBordered(false);
+    field.setDrawsBackground(false);
+    field.setFocusRingType(NSFocusRingType::None);
+    field.setStringValue(&s(value));
+    field.setFont(Some(&NSFont::systemFontOfSize(13.)));
+    field.setTextColor(Some(&NSColor::labelColor()));
+    inner.addSubview(&field);
+    field
+}
+
+/// 键盘键帽风格按钮（快捷键录制用：浅灰圆角底 + 细描边，录键时可切换品牌蓝底）
+pub fn keycap_button(
+    parent: &NSView,
     controller: &Controller,
+    title: &str,
     tag: isize,
     frame: NSRect,
-) -> Retained<NSPopUpButton> {
-    let popup = NSPopUpButton::initWithFrame_pullsDown(view.mtm().alloc(), frame, false);
-    unsafe {
-        popup.setTarget(Some(controller));
-        popup.setAction(Some(sel!(action:)));
+) -> (Retained<NSBox>, Retained<NSButton>) {
+    let container = box_view(
+        parent,
+        frame,
+        7.,
+        &keycap_bg_color(),
+        Some(&keycap_border_color()),
+        1.,
+    );
+    let inner = container.contentView().unwrap();
+    let title_lbl = label_styled(
+        &inner,
+        title,
+        rect(
+            4.,
+            (frame.size.height - 17.) / 2.,
+            frame.size.width - 8.,
+            17.,
+        ),
+        13.,
+        unsafe { NSFontWeightMedium },
+        &NSColor::labelColor(),
+    );
+    title_lbl.setAlignment(NSTextAlignment::Center);
+    title_lbl.setTag(9012);
+    let btn = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            &s(""),
+            Some(controller),
+            Some(sel!(action:)),
+            parent.mtm(),
+        )
+    };
+    btn.setBordered(false);
+    btn.setTag(tag);
+    btn.setFrame(rect(0., 0., frame.size.width, frame.size.height));
+    btn.setAutoresizingMask(Mask::ViewWidthSizable | Mask::ViewHeightSizable);
+    inner.addSubview(&btn);
+    (container, btn)
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.2} GB", bytes as f64 / 1_000_000_000.0)
+    } else if bytes >= 1_000_000 {
+        format!("{:.0} MB", bytes as f64 / 1_000_000.0)
+    } else if bytes >= 1_000 {
+        format!("{:.0} KB", bytes as f64 / 1_000.0)
+    } else {
+        format!("{bytes} B")
     }
-    popup.setTag(tag);
-    view.addSubview(&popup);
-    popup
+}
+
+pub fn free_disk_bytes(path: &Path) -> Option<u64> {
+    let cstr = std::ffi::CString::new(path.to_string_lossy().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(cstr.as_ptr(), &mut stat) } == 0 {
+        Some(stat.f_bavail as u64 * stat.f_frsize as u64)
+    } else {
+        None
+    }
 }
 
 /// 胶囊形语言选择器（固定宽 100、高 28、灰底圆角 14，居中字 + 右侧小箭头，对齐 LanguagePill）
