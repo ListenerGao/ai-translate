@@ -14,7 +14,7 @@
 
 ## 已定决策
 
-- `rust` 分支按 [Goal 10](goals/20261224-0437-10-rust-migration.md) 推进。Cargo workspace 放在 `crates/`，Rust 服务和 CLI 用 `npm run aitd:rust`、`npm run ait:rust -- <参数>`，验证用 `npm run test:rust`、`npm run e2e:rust`。浏览器插件保留纯 TypeScript 轻量实现（168 KB，无需 `wasm-unsafe-eval`，主人 2026-12-25 实测对比 6.1 MB Wasm 体积后定）。Rust 桌面端在 `apps/desktop-rust`，样式对齐旧版 Swift 界面，用 `npm run desktop:rust:test`、`npm run desktop:rust:build` 验证和构建，Rust 原生发布包用 `npm run release:rust`（`scripts/package-release-rust.sh`，产出独立 zip，不含 Node.js）。正式切换待验收。
+- Rust 原生栈（[Goal 10](goals/20261224-0437-10-rust-migration.md)）已验收并合入 `main`（v0.2.5 / Build 10）。Cargo workspace 放在 `crates/`，Rust 服务和 CLI 用 `npm run aitd:rust`、`npm run ait:rust -- <参数>`，验证用 `npm run test:rust`、`npm run e2e:rust`。浏览器插件保留纯 TypeScript 轻量实现（168 KB，无需 `wasm-unsafe-eval`，主人 2026-12-25 实测对比 6.1 MB Wasm 体积后定）。Rust 桌面端在 `apps/desktop-rust`（支持「自动翻译」本地中英互译），用 `npm run desktop:rust:test`、`npm run desktop:rust:build` 验证和构建，Rust 原生发布包用 `npm run release:rust`（`scripts/package-release-rust.sh`，产出独立 zip，不含 Node.js）。
 
 - 模型：Index-Translate-2B（GGUF，`llama-server` 运行）。模型配置预留 9B 等其他模型，切换只改配置。
 - 架构以 `docs/architecture-v2.html` 为准：插件、命令行、桌面应用只连 `aitd`，`aitd` 管 `llama-server`、调度、缓存和术语表；翻译核心 `packages/core` 用 TypeScript，`aitd`、`ait` 用 Node 22 运行（不用 Bun，主人 2026-10-19 定）；桌面应用用 Swift 原生（SwiftUI + AppKit，不用 Tauri，主人 2026-10-20 定），Markdown、SRT 的拆分重组交给 aitd 的 `/api/translate-document`，和命令行共用 core 的代码。
