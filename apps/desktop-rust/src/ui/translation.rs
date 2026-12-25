@@ -624,6 +624,10 @@ impl Pane {
     }
 
     pub fn preview(&mut self, text: &str, error: bool) {
+        self.preview_with_output(text, None, error);
+    }
+
+    pub fn preview_with_output(&mut self, text: &str, output: Option<&str>, error: bool) {
         self.input.set(text);
         self.previous = text.to_owned();
         self.pending = None;
@@ -641,8 +645,11 @@ impl Pane {
         let resolved = data::resolve_target(source, target, text);
         self.resolved_target = resolved;
         let _ = self.translation.begin(text, source, resolved);
+        let provided = output.and_then(|raw| data::paragraphs(raw).ok());
         for i in 0..self.translation.original.len() {
-            let value = if resolved == "en" {
+            let value = if let Some(line) = provided.as_ref().and_then(|v| v.get(i)) {
+                line.as_str()
+            } else if resolved == "en" {
                 if i % 2 == 0 {
                     "A small step forward."
                 } else {

@@ -618,7 +618,12 @@ impl Ui {
             } else {
                 "A small step forward.\n\nThe first light of morning fell across the river.".into()
             };
-            pane.preview(&text, has("--error"));
+            let output = if let Some(path) = value("--preview-output") {
+                Some(std::fs::read_to_string(path).map_err(|_| "读不了预览译文文件")?)
+            } else {
+                None
+            };
+            pane.preview_with_output(&text, output.as_deref(), has("--error"));
             if has("--selection") {
                 pane.input.text.setSelectedRange(NSRange::new(0, 5));
                 pane.tick(&self.rt, None);
