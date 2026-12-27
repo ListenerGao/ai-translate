@@ -1,4 +1,5 @@
 import type { TranslateErrorCode } from "@ai-translate/core";
+import type { SiteRule } from "./settings.ts";
 
 /** content script 连接后台用的长连接名 */
 export const PAGE_PORT = "ait-page";
@@ -23,9 +24,21 @@ export type BackgroundToPage =
   | { type: "result"; id: string; text: string; cached: boolean }
   | { type: "error"; id: string; code: TranslateErrorCode; message: string };
 
+/** 串行更新按网站规则与使用习惯，避免多标签页并发写入 chrome.storage.local 互相覆盖 */
+export type SiteStateAction =
+  | { kind: "set-rule"; host: string; rule: SiteRule | null }
+  | { kind: "habit-on"; host: string; learnTimes: number }
+  | { kind: "habit-off"; host: string; learnTimes: number }
+  | { kind: "habit-asked"; host: string };
+
+export interface SiteStateResult {
+  counted?: boolean;
+  learned?: SiteRule;
+}
+
 /**
  * 网页端、弹窗发给后台的一次性消息：打开设置页（content script 不能直接打开）、翻译选中的文字（划词）、
- * 报告页面翻译状态（自动开启后更新图标角标）、切换标签页翻译（弹窗）
+ * 报告页面翻译状态（自动开启后更新图标角标）、切换标签页翻译（弹窗）、串行更新网站规则与习惯
  */
 export type RuntimeMessage =
   | { type: "open-options" }
@@ -33,7 +46,8 @@ export type RuntimeMessage =
   | { type: "translate-selection"; text: string; target?: string }
   | { type: "page-state"; active: boolean }
   /** 工具栏弹窗：切换指定标签页的翻译，回复 TabStatus（页面不能翻译时为 null） */
-  | { type: "toggle-tab"; tabId: number };
+  | { type: "toggle-tab"; tabId: number }
+  | { type: "site-state"; action: SiteStateAction };
 
 export type SelectionResult = { ok: true; text: string } | { ok: false; message: string };
 

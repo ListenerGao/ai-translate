@@ -12,7 +12,7 @@ ${TAG}[data-layout="inline"] { display: inline !important; margin: 0 0 0 0.5em !
 ${TAG}[data-state="pending"] { opacity: 0.45 !important; font-size: 0.85em !important; }
 ${TAG}[data-state="error"] { opacity: 0.75 !important; font-size: 0.85em !important; font-style: italic !important; }
 .ait-only { font-size: 0 !important; }
-.ait-only > :not(${TAG}) { display: none !important; }
+.ait-only > [data-ait-orig] { display: none !important; }
 .ait-only > ${TAG} { font-size: var(--ait-font-size) !important; margin-top: 0 !important; }
 .ait-only > ${TAG}[data-layout="inline"] { margin-left: 0 !important; }
 `;
@@ -145,17 +145,27 @@ export function applyDisplayMode(view: BlockView, mode: DisplayMode): void {
   if (mode === "translation-only") {
     if (!view.el.classList.contains("ait-only")) {
       view.el.style.setProperty("--ait-font-size", getComputedStyle(view.el).fontSize);
+      for (const child of view.el.children) {
+        if (child !== node && boxKind(child) === "inline") child.setAttribute("data-ait-orig", "");
+      }
       view.el.classList.add("ait-only");
     }
     node.dataset.layout = "block";
     return;
   }
+  unmarkOrigChildren(view.el);
   view.el.classList.remove("ait-only");
   view.el.style.removeProperty("--ait-font-size");
   if (!view.hadClassAttr && view.el.getAttribute("class") === "") view.el.removeAttribute("class");
   if (!view.hadStyleAttr && view.el.getAttribute("style") === "") view.el.removeAttribute("style");
   node.dataset.layout = view.inline && ownTextLines(view.el, node).count === 1 ? "inline" : "block";
   settleLayout(view, node, mode);
+}
+
+function unmarkOrigChildren(el: HTMLElement): void {
+  for (const child of el.children) {
+    if (child.hasAttribute("data-ait-orig")) child.removeAttribute("data-ait-orig");
+  }
 }
 
 /**
@@ -191,6 +201,7 @@ export function showError(view: BlockView, message: string, target: string): voi
 export function clearView(view: BlockView): void {
   view.node?.remove();
   view.node = null;
+  unmarkOrigChildren(view.el);
   if (view.el.classList.contains("ait-only")) {
     view.el.classList.remove("ait-only");
   }

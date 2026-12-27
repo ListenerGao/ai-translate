@@ -41,6 +41,7 @@ const RETRY_MS = 5000;
 export class PageSession {
   #active = false;
   #disposed = false;
+  #startSeq = 0;
   #settings: Settings | null = null;
   #blocks = new Map<string, Block>();
   #byElement = new WeakMap<Element, Block>();
@@ -87,9 +88,12 @@ export class PageSession {
   }
 
   async start(): Promise<void> {
-    if (this.#active || this.#disposed) return;
+    if (this.#active || this.#disposed || document.body === null) return;
     this.#active = true;
-    this.#settings = await loadSettings();
+    const seq = ++this.#startSeq;
+    const settings = await loadSettings();
+    if (!this.#active || this.#disposed || seq !== this.#startSeq || document.body === null) return;
+    this.#settings = settings;
     ensureStyle();
 
     this.#intersection = new IntersectionObserver((entries) => this.#onIntersect(entries), {
@@ -145,9 +149,29 @@ export class PageSession {
   // ---------- 段落发现 ----------
 
   #scan(): void {
-    if (!this.#active || this.#settings === null) return;
+    if (!this.#active || this.#settings === null || document.body === null) return;
+    // 清理 SPA 路由切换后已脱离文档的旧节点，避免内存泄漏
+    const cancelRemoved: string[] = [];
+    for (const [id, block] of this.#blocks) {
+      if (block.el.isConnected) continue;
+      this.#intersection?.unobserve(block.el);
+      if (block.status === "queued") cancelRemoved.push(id);
+      this.#blocks.delete(id);
+      this.#visible.delete(id);
+    }
+    if (cancelRemoved.length > 0) this.#send({ type: "cancel", ids: cancelRemoved }, false);
+
     for (const { el, text, nodes, refs } of new BlockFinder().find(document.body, this.#target)) {
-      if (this.#byElement.has(el)) continue;
+      const existing = this.#byElement.get(el);
+      if (existing !== undefined) {
+        if (existing.text === text) continue;
+        // SPA 复用 DOM 元素替换正文时，清理旧译文并按新文本重新排队
+        this.#intersection?.unobserve(el);
+        if (existing.status === "queued") this.#send({ type: "cancel", ids: [existing.id] }, false);
+        clearView(existing);
+        this.#blocks.delete(existing.id);
+        this.#visible.delete(existing.id);
+      }
       const block: Block = {
         id: String(this.#nextId++),
         el,
@@ -324,7 +348,9 @@ export class PageSession {
       block.status = "idle";
       clearPending(block);
       showBanner(msg.message, () => {
-        chrome.runtime.sendMessage({ type: "open-options" }).catch(() => {});
+        try {
+          void chrome.runtime.sendMessage({ type: "open-options" }).catch(() => {});
+        } catch {}
       });
       this.#bannerShown = true;
       if (msg.code === "unreachable" && this.#retryTimer === 0) {

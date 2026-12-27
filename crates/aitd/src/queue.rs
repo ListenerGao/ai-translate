@@ -22,11 +22,42 @@ pub struct Options {
 }
 
 struct Job {
-    key: String,
+    cache_key: String,
+    active_key: String,
     segment: Segment,
     terms: Vec<Entry>,
     options: Arc<Options>,
     sender: UnboundedSender<Value>,
+}
+
+struct FinishGuard {
+    queue: Arc<Queue>,
+    active_key: Option<String>,
+    cache_key: String,
+}
+
+impl FinishGuard {
+    fn complete(mut self, outcome: Result<String, Failure>) {
+        if let Some(active_key) = self.active_key.take() {
+            self.queue
+                .finish(active_key, self.cache_key.clone(), outcome);
+        }
+    }
+}
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        if let Some(active_key) = self.active_key.take() {
+            self.queue.finish(
+                active_key,
+                self.cache_key.clone(),
+                Err(Failure::new(
+                    ait_core::ErrorCode::Server,
+                    "内部翻译任务中断",
+                )),
+            );
+        }
+    }
 }
 
 struct State {
@@ -70,28 +101,43 @@ impl Queue {
     ) -> UnboundedReceiver<Value> {
         let (sender, receiver) = unbounded_channel();
         let options = Arc::new(options);
+        // 在锁外先算好术语匹配与缓存键，缩短全局互斥锁占用时间
+        let prepared: Vec<(Segment, Vec<Entry>, String, String)> = segments
+            .into_iter()
+            .map(|segment| {
+                let terms = glossary::matching(&segment.text, &options.terms);
+                let cache_key = cache_key::key(
+                    DEFAULT_MODEL_ID,
+                    &options.source,
+                    &options.target,
+                    &terms,
+                    segment.markup.as_deref().unwrap_or(&segment.text),
+                );
+                let active_key = if segment.markup.is_some() {
+                    format!("m:{cache_key}")
+                } else {
+                    format!("p:{cache_key}")
+                };
+                (segment, terms, cache_key, active_key)
+            })
+            .collect();
+        let cache_keys: Vec<String> = prepared.iter().map(|(_, _, k, _)| k.clone()).collect();
         let mut state = self.state.lock().unwrap();
-        for segment in segments {
-            let terms = glossary::matching(&segment.text, &options.terms);
-            let key = cache_key::key(
-                DEFAULT_MODEL_ID,
-                &options.source,
-                &options.target,
-                &terms,
-                segment.markup.as_deref().unwrap_or(&segment.text),
-            );
-            if let Ok(Some(text)) = state.cache.get(&key) {
+        let hits = state.cache.get_many(&cache_keys);
+        for ((segment, terms, cache_key, active_key), hit) in prepared.into_iter().zip(hits) {
+            if let Some(text) = hit {
                 let _ = sender.send(json!({"id":segment.id,"text":text,"cached":true}));
                 continue;
             }
             let job = Job {
-                key: key.clone(),
+                cache_key,
+                active_key: active_key.clone(),
                 segment,
                 terms,
                 options: options.clone(),
                 sender: sender.clone(),
             };
-            if let Some(active) = state.active.get_mut(&key) {
+            if let Some(active) = state.active.get_mut(&active_key) {
                 active.push(job);
             } else {
                 state.waiting.push(job);
@@ -119,42 +165,54 @@ impl Queue {
                 break;
             };
             let job = state.waiting.remove(index);
-            if let Some(active) = state.active.get_mut(&job.key) {
+            if let Some(active) = state.active.get_mut(&job.active_key) {
                 active.push(job);
                 continue;
             }
             if job.options.batch {
                 state.batch += 1;
             }
-            let key = job.key.clone();
+            let active_key = job.active_key.clone();
+            let cache_key = job.cache_key.clone();
             let model = self.model.clone();
             let segment = job.segment.clone();
             let options = job.options.clone();
             let terms = job.terms.clone();
-            state.active.insert(key.clone(), vec![job]);
-            let queue = self.clone();
+            state.active.insert(active_key.clone(), vec![job]);
+            let guard = FinishGuard {
+                queue: self.clone(),
+                active_key: Some(active_key),
+                cache_key,
+            };
             tokio::spawn(async move {
                 let outcome = model
                     .translate(&segment, &options.source, &options.target, &terms)
                     .await;
-                queue.finish(key, outcome);
+                guard.complete(outcome);
             });
         }
     }
 
-    fn finish(self: &Arc<Self>, key: String, outcome: Result<String, Failure>) {
+    fn finish(
+        self: &Arc<Self>,
+        active_key: String,
+        cache_key: String,
+        outcome: Result<String, Failure>,
+    ) {
         let mut state = self.state.lock().unwrap();
-        let mut jobs = state.active.remove(&key).unwrap();
+        let Some(mut jobs) = state.active.remove(&active_key) else {
+            return;
+        };
         if jobs[0].options.batch {
             state.batch -= 1;
         }
         if let Ok(text) = &outcome {
-            let _ = state.cache.put(&key, text);
+            let _ = state.cache.put(&cache_key, text);
         }
         // 已经开始的任务即使断连也写缓存。等待同一段的请求共享结果。
         let mut i = 0;
         while i < state.waiting.len() {
-            if state.waiting[i].key == key {
+            if state.waiting[i].active_key == active_key {
                 jobs.push(state.waiting.remove(i));
             } else {
                 i += 1;

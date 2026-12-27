@@ -32,6 +32,7 @@ export class SqliteCache implements CacheStore {
     chmodSync(file, 0o600);
     this.#db = new DatabaseSync(file);
     this.#db.exec(`
+      PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       CREATE TABLE IF NOT EXISTS translations (key TEXT PRIMARY KEY, text TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID;
@@ -59,6 +60,7 @@ export class SqliteCache implements CacheStore {
   }
 
   get size(): number {
+    if (this.#closed) return 0;
     return (this.#db.prepare("SELECT COUNT(*) AS n FROM translations").get() as { n: number }).n;
   }
 

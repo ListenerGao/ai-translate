@@ -122,3 +122,41 @@ fn malformed_subtitles_report_original_line() {
         assert_eq!(srt::parse(input).unwrap_err().line, line);
     }
 }
+
+#[test]
+fn srt_unwrapped_split_marker_does_not_panic() {
+    let input = "1\n00:00:01,000 --> 00:00:02,000\n<i>hello <x0</i><i>/> <b>world</b></i>\n";
+    let doc = srt::parse(input).unwrap();
+    let unit = doc.units().next().unwrap();
+    // 合并相邻文本后检测到潜在标记，应自动退回纯文本而非越界崩溃
+    assert!(unit.segment.markup.is_none());
+    let translated = Translations::from([("s1".into(), "你好 <x0/> 世界".into())]);
+    let rendered = doc.render(&translated, false);
+    assert!(rendered.contains("<i>你好 世界</i>"));
+}
+
+#[test]
+fn markdown_blockquote_rules_and_linear_unclosed_delimiters() {
+    let quote_doc = markdown::parse("> ---\n> Quoted text\n> ---\n");
+    let units: Vec<_> = quote_doc.units().collect();
+    assert_eq!(units.len(), 1);
+    assert_eq!(units[0].segment.text, "Quoted text");
+
+    // 嵌套未闭合括号内仍保留合法链接
+    let nested = markdown::parse("[[guide](https://example.com) text\n");
+    let nested_unit = nested.units().next().unwrap();
+    assert!(
+        nested_unit
+            .segment
+            .markup
+            .as_deref()
+            .is_some_and(|m| m.contains("<g1>guide</g1>"))
+    );
+
+    // 20,000 个未闭合 `[` 应在线性时间内完成，不发生 O(N^2) 退化
+    let huge = format!("{}a\n", "[".repeat(20_000));
+    let started = std::time::Instant::now();
+    let doc = markdown::parse(&huge);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(doc.units().count(), 1);
+}

@@ -3,8 +3,8 @@
 // - 自动开启时在右下角给一个提示，可以还原这一页，或让这个网站以后不再自动翻译
 // - 英文页面够不上文章、但有一定文字量时问一句要不要翻译；同一网站连续两次没理会就不再问
 // - 记住使用习惯：同一网站手动开了两次就设成「总是翻译」，自动翻译后被还原两次就设成「从不翻译」，都可以撤回
-import type { RuntimeMessage } from "../shared/messages.ts";
-import { loadSettings, saveSettings, type SiteHabit, type SiteRule } from "../shared/settings.ts";
+import type { RuntimeMessage, SiteStateAction, SiteStateResult } from "../shared/messages.ts";
+import { loadSettings, type SiteRule } from "../shared/settings.ts";
 import { extensionAlive } from "./alive.ts";
 import { ASK_MIN_LONG_CHARS, detectPage } from "./detect.ts";
 import type { PageSession } from "./session.ts";
@@ -19,9 +19,29 @@ const LEARN_TIMES = 2;
 /** 同一网站的询问连续这么多次没被理会，就不再问 */
 const MAX_UNANSWERED_ASKS = 2;
 
+function pageKey(): string {
+  // 忽略普通页内锚点 #section，避免目录跳转反复触发自动翻译与重置习惯计数；保留 hash 路由 #/
+  return location.hash.startsWith("#/") ? location.href : location.origin + location.pathname + location.search;
+}
+
+function sendRuntime(msg: RuntimeMessage): void {
+  try {
+    void chrome.runtime.sendMessage(msg).catch(() => {});
+  } catch {}
+}
+
+async function requestSiteState(action: SiteStateAction): Promise<SiteStateResult> {
+  if (!extensionAlive()) return {};
+  try {
+    return ((await chrome.runtime.sendMessage({ type: "site-state", action } satisfies RuntimeMessage)) as SiteStateResult | undefined) ?? {};
+  } catch {
+    return {};
+  }
+}
+
 export class AutoOpener {
   readonly #session: PageSession;
-  #url = location.href;
+  #url = pageKey();
   #poll = 0;
   #retry = 0;
   #disposed = false;
@@ -36,14 +56,15 @@ export class AutoOpener {
   }
 
   start(): void {
-    void this.#check(true);
+    void this.#check(true).catch(() => {});
     this.#poll = window.setInterval(() => {
-      if (location.href === this.#url) return;
-      this.#url = location.href;
+      const next = pageKey();
+      if (next === this.#url) return;
+      this.#url = next;
       this.#countedOn = false;
       this.#countedOff = false;
       clearTimeout(this.#retry);
-      void this.#check(true);
+      void this.#check(true).catch(() => {});
     }, URL_POLL_MS);
   }
 
@@ -58,17 +79,11 @@ export class AutoOpener {
     hideNotice();
     this.#autoStarted = false;
     if (this.#disposed || this.#countedOn || !extensionAlive()) return;
-    const settings = await loadSettings();
-    if (!settings.autoTranslate || settings.siteRules[location.hostname] !== undefined) return;
-    this.#countedOn = true;
-    const habit = settings.siteHabits[location.hostname] ?? {};
-    const on = (habit.on ?? 0) + 1;
-    if (on < LEARN_TIMES) {
-      await this.#saveHabit({ ...habit, on, asked: 0 });
-      return;
+    const res = await requestSiteState({ kind: "habit-on", host: location.hostname, learnTimes: LEARN_TIMES });
+    if (res.counted) this.#countedOn = true;
+    if (res.learned === "always") {
+      showNotice("这个网站你手动开了两次翻译，以后会自动翻译", [{ label: "撤回", run: () => void this.#setRule(undefined).then(hideNotice) }]);
     }
-    await this.#setRule("always");
-    showNotice("这个网站你手动开了两次翻译，以后会自动翻译", [{ label: "撤回", run: () => void this.#setRule(undefined).then(hideNotice) }]);
   }
 
   /** 手动还原之后：还原的是自动开的翻译就记一次，够次数就设成「从不翻译」 */
@@ -76,17 +91,11 @@ export class AutoOpener {
     if (!this.#autoStarted) return;
     this.#autoStarted = false;
     if (this.#disposed || this.#countedOff || !extensionAlive()) return;
-    const settings = await loadSettings();
-    if (!settings.autoTranslate || settings.siteRules[location.hostname] !== undefined) return;
-    this.#countedOff = true;
-    const habit = settings.siteHabits[location.hostname] ?? {};
-    const off = (habit.off ?? 0) + 1;
-    if (off < LEARN_TIMES) {
-      await this.#saveHabit({ ...habit, off });
-      return;
+    const res = await requestSiteState({ kind: "habit-off", host: location.hostname, learnTimes: LEARN_TIMES });
+    if (res.counted) this.#countedOff = true;
+    if (res.learned === "never") {
+      showNotice("这个网站的自动翻译你还原了两次，以后不再自动翻译", [{ label: "撤回", run: () => void this.#setRule(undefined).then(hideNotice) }]);
     }
-    await this.#setRule("never");
-    showNotice("这个网站的自动翻译你还原了两次，以后不再自动翻译", [{ label: "撤回", run: () => void this.#setRule(undefined).then(hideNotice) }]);
   }
 
   /** 按网站规则和检测结果决定要不要开启：「从不翻译」不开，「总是翻译」直接开，否则英文文章才开，拿不准的问一句 */
@@ -133,8 +142,7 @@ export class AutoOpener {
 
   async #unanswered(): Promise<void> {
     if (this.#disposed || !extensionAlive()) return;
-    const habit = (await loadSettings()).siteHabits[location.hostname] ?? {};
-    await this.#saveHabit({ ...habit, asked: (habit.asked ?? 0) + 1 });
+    await requestSiteState({ kind: "habit-asked", host: location.hostname });
   }
 
   /** 开启翻译（提示条收起），图标加上角标 */
@@ -142,13 +150,13 @@ export class AutoOpener {
     hideNotice();
     if (this.#disposed || this.#session.active) return;
     await this.#session.start();
-    chrome.runtime.sendMessage({ type: "page-state", active: true } satisfies RuntimeMessage).catch(() => {});
+    sendRuntime({ type: "page-state", active: true });
   }
 
   /** 还原这一页（停止翻译时提示条一起收起），图标角标去掉 */
   async #restore(): Promise<void> {
     this.#session.stop();
-    if (extensionAlive()) await chrome.runtime.sendMessage({ type: "page-state", active: false } satisfies RuntimeMessage).catch(() => {});
+    if (extensionAlive()) sendRuntime({ type: "page-state", active: false });
   }
 
   /** 这个网站设成「从不翻译」并还原这一页；工具栏弹窗的「当前网站」里可以改回 */
@@ -160,20 +168,8 @@ export class AutoOpener {
     showNotice("这个网站以后不再自动翻译，可以在工具栏弹窗的「当前网站」里改回");
   }
 
-  async #saveHabit(habit: SiteHabit): Promise<void> {
-    const { siteHabits } = await loadSettings();
-    await saveSettings({ siteHabits: { ...siteHabits, [location.hostname]: habit } });
-  }
-
   /** 定下（或去掉）这个网站的规则；之前记的使用习惯作废，从头算 */
   async #setRule(rule: SiteRule | undefined): Promise<void> {
-    if (!extensionAlive()) return;
-    const settings = await loadSettings();
-    const siteRules = { ...settings.siteRules };
-    const siteHabits = { ...settings.siteHabits };
-    if (rule === undefined) delete siteRules[location.hostname];
-    else siteRules[location.hostname] = rule;
-    delete siteHabits[location.hostname];
-    await saveSettings({ siteRules, siteHabits });
+    await requestSiteState({ kind: "set-rule", host: location.hostname, rule: rule ?? null });
   }
 }

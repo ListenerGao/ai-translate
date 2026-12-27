@@ -36,7 +36,7 @@ if (!existsSync(keyFile) || readFileSync(keyFile, "utf8").trim() === "") {
 }
 chmodSync(keyFile, 0o600);
 const apiKey = readFileSync(keyFile, "utf8").trim();
-const log = new Logger(join(home, "logs", "aitd.log"), { echo: true });
+const log = new Logger(join(home, "logs", "aitd.log"), { echo: Boolean(process.stdout.isTTY) });
 
 const managed =
   env.AIT_MODEL_URL === undefined

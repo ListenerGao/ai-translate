@@ -23,17 +23,26 @@ use std::{
 #[link(name = "ServiceManagement", kind = "framework")]
 unsafe extern "C" {}
 
-// SMAppService 只允许正式安装的 App 修改自己的登录项。
+// SMAppService 只允许装在 /Applications 或 ~/Applications 的正式 App 修改登录项。
 fn login_service() -> Option<Retained<objc2_foundation::NSObject>> {
     let path = objc2_foundation::NSBundle::mainBundle()
         .bundlePath()
         .to_string();
-    let installed = std::env::home_dir()?.join("Applications/AI Translate.app");
-    if std::path::Path::new(&path) != installed {
+    let user_app = std::env::home_dir()?.join("Applications/AI Translate.app");
+    let sys_app = std::path::Path::new("/Applications/AI Translate.app");
+    let current = std::path::Path::new(&path);
+    if current != user_app && current != sys_app {
         return None;
     }
     let class = objc2::runtime::AnyClass::get(c"SMAppService")?;
     unsafe { objc2::msg_send![class, mainAppService] }
+}
+
+pub fn is_translocated() -> bool {
+    objc2_foundation::NSBundle::mainBundle()
+        .bundlePath()
+        .to_string()
+        .contains("/AppTranslocation/")
 }
 
 pub fn login_status() -> Option<isize> {
@@ -67,13 +76,19 @@ fn snapshot(board: &NSPasteboard) -> Option<Vec<Retained<NSPasteboardItem>>> {
     if let Some(items) = board.pasteboardItems() {
         for item in items.iter() {
             let new = NSPasteboardItem::new();
+            let mut wrote = false;
             for ty in item.types().iter() {
-                let data = item.dataForType(&ty)?;
-                if !new.setData_forType(&data, &ty) {
-                    return None;
+                // 延迟/占位类型（如 Finder 承诺文件、密码管理器标记）可能返回 nil，跳过即可
+                let Some(data) = item.dataForType(&ty) else {
+                    continue;
+                };
+                if new.setData_forType(&data, &ty) {
+                    wrote = true;
                 }
             }
-            copied.push(new);
+            if wrote {
+                copied.push(new);
+            }
         }
     }
     Some(copied)
@@ -176,8 +191,9 @@ pub fn card_frame(mtm: MainThreadMarker, width: f64, height: f64) -> NSRect {
                 && mouse.y < f.origin.y + f.size.height
         })
         .or_else(|| NSScreen::mainScreen(mtm))
-        .unwrap()
-        .visibleFrame();
+        .or_else(|| NSScreen::screens(mtm).firstObject())
+        .map(|s| s.visibleFrame())
+        .unwrap_or_else(|| NSRect::new(NSPoint::new(0., 0.), NSSize::new(1440., 900.)));
     let left = screen.origin.x + 8.;
     let bottom = screen.origin.y + 8.;
     let x = (mouse.x - 20.).clamp(
@@ -198,6 +214,101 @@ pub fn card_frame(mtm: MainThreadMarker, width: f64, height: f64) -> NSRect {
     )
 }
 
+#[derive(Debug, Clone)]
+struct VoiceCandidate {
+    index: usize,
+    name: String,
+    language: String,
+    quality: isize,
+    novelty: bool,
+}
+
+fn pick_best_voice(voices: &[VoiceCandidate], code: &str) -> Option<usize> {
+    const NOVELTY: &[&str] = &[
+        "Albert",
+        "Bad News",
+        "Bahh",
+        "Bells",
+        "Boing",
+        "Bubbles",
+        "Cellos",
+        "Good News",
+        "Jester",
+        "Organ",
+        "Superstar",
+        "Trinoids",
+        "Whisper",
+        "Wobble",
+        "Zarvox",
+        "Deranged",
+        "Hysterical",
+        "Pipe Organ",
+    ];
+    const CHARACTER: &[&str] = &[
+        "Eddy", "Flo", "Grandma", "Grandpa", "Reed", "Rocko", "Sandy", "Shelley", "Fred", "Junior",
+        "Kathy", "Ralph",
+    ];
+    let want = code
+        .split(['-', '_'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let preferred_region = match want.as_str() {
+        "zh" => Some("CN"),
+        "en" => Some("US"),
+        "es" => Some("ES"),
+        "fr" => Some("FR"),
+        "de" => Some("DE"),
+        "ja" => Some("JP"),
+        "ko" => Some("KR"),
+        _ => None,
+    };
+    let preferred_names: &[&str] = match want.as_str() {
+        "en" => &[
+            "Ava", "Samantha", "Allison", "Susan", "Zoe", "Tom", "Alex", "Daniel", "Karen",
+            "Moira", "Serena", "Tessa",
+        ],
+        "zh" => &[
+            "Tingting", "婷婷", "Yu-shu", "语舒", "Lilian", "Lili", "Meijia", "美嘉", "Sinji",
+            "善怡",
+        ],
+        "ja" => &["Kyoko", "Otoya"],
+        "ko" => &["Yuna"],
+        "fr" => &["Amélie", "Thomas", "Audrey"],
+        "de" => &["Anna", "Petra", "Markus"],
+        "es" => &["Mónica", "Paulina", "Jorge"],
+        _ => &[],
+    };
+    let mut best: Option<(f64, usize)> = None;
+    for voice in voices {
+        let mut parts = voice.language.split(['-', '_']);
+        let lang = parts.next().unwrap_or_default().to_ascii_lowercase();
+        if lang != want {
+            continue;
+        }
+        let base = voice.name.split(" (").next().unwrap_or(&voice.name);
+        if voice.novelty || NOVELTY.contains(&base) {
+            continue;
+        }
+        let mut score = (voice.quality as f64) * 10.0;
+        if let Some(reg) = preferred_region
+            && parts.next().is_some_and(|p| p.eq_ignore_ascii_case(reg))
+        {
+            score += 40.0;
+        }
+        if let Some(rank) = preferred_names.iter().position(|n| *n == base) {
+            score += 10.0 - (rank as f64) * 0.1;
+        }
+        if CHARACTER.contains(&base) {
+            score -= 5.0;
+        }
+        if best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, voice.index));
+        }
+    }
+    best.map(|(_, idx)| idx)
+}
+
 pub struct Speaker(Retained<AVSpeechSynthesizer>);
 impl Speaker {
     pub fn new() -> Self {
@@ -213,16 +324,32 @@ impl Speaker {
             self.stop();
             return Ok(());
         }
+        if text.trim().is_empty() {
+            return Ok(());
+        }
         let text = NSString::from_str(text);
         let language = unsafe { NLLanguageRecognizer::dominantLanguageForString(&text) }
             .ok_or("无法识别原文语言")?
             .to_string();
         let code = language.split('-').next().unwrap_or_default();
         let voices = unsafe { AVSpeechSynthesisVoice::speechVoices() };
-        let voice = voices
+        let candidates: Vec<VoiceCandidate> = voices
             .iter()
-            .find(|v| unsafe { v.language() }.to_string().split('-').next() == Some(code))
-            .ok_or("本机没有该语言的语音")?;
+            .enumerate()
+            .map(|(index, v)| {
+                let quality: isize = unsafe { objc2::msg_send![&*v, quality] };
+                let traits: usize = unsafe { objc2::msg_send![&*v, voiceTraits] };
+                VoiceCandidate {
+                    index,
+                    name: unsafe { v.name() }.to_string(),
+                    language: unsafe { v.language() }.to_string(),
+                    quality,
+                    novelty: (traits & 1) != 0,
+                }
+            })
+            .collect();
+        let best = pick_best_voice(&candidates, code).ok_or("本机没有该语言的语音")?;
+        let voice = voices.objectAtIndex(best);
         unsafe {
             let utterance = AVSpeechUtterance::speechUtteranceWithString(&text);
             utterance.setVoice(Some(&voice));
@@ -309,6 +436,7 @@ pub struct Combo {
 pub struct Hotkeys {
     handler: Ptr,
     keys: [Ptr; 2],
+    active: [Option<(u32, u32)>; 2],
 }
 impl Hotkeys {
     pub fn new() -> Self {
@@ -330,6 +458,7 @@ impl Hotkeys {
         Self {
             handler,
             keys: [ptr::null_mut(); 2],
+            active: [None; 2],
         }
     }
 
@@ -337,9 +466,18 @@ impl Hotkeys {
         PRESS.swap(0, Ordering::AcqRel)
     }
 
+    pub fn is_registered(&self, index: usize) -> bool {
+        !self.keys[index].is_null()
+    }
+
     pub fn register(&mut self, index: usize, combo: &Combo) -> bool {
         if self.handler.is_null() || combo.modifiers & 0x1800 == 0 || combo.key.is_empty() {
             return false;
+        }
+        if !self.keys[index].is_null()
+            && self.active[index] == Some((combo.key_code, combo.modifiers))
+        {
+            return true;
         }
         let mut key = ptr::null_mut();
         let id = HotkeyId {
@@ -361,6 +499,7 @@ impl Hotkeys {
         }
         self.clear(index);
         self.keys[index] = key;
+        self.active[index] = Some((combo.key_code, combo.modifiers));
         true
     }
 
@@ -370,6 +509,7 @@ impl Hotkeys {
                 UnregisterEventHotKey(self.keys[index]);
             }
             self.keys[index] = ptr::null_mut();
+            self.active[index] = None;
         }
     }
 }
@@ -463,5 +603,41 @@ mod tests {
                 .to_string(),
             "two"
         );
+    }
+
+    #[test]
+    fn voice_picker_filters_novelty_and_prefers_region() {
+        let list = vec![
+            VoiceCandidate {
+                index: 0,
+                name: "Boing".into(),
+                language: "en-US".into(),
+                quality: 2,
+                novelty: true,
+            },
+            VoiceCandidate {
+                index: 1,
+                name: "Sinji".into(),
+                language: "zh-HK".into(),
+                quality: 1,
+                novelty: false,
+            },
+            VoiceCandidate {
+                index: 2,
+                name: "Tingting".into(),
+                language: "zh-CN".into(),
+                quality: 1,
+                novelty: false,
+            },
+            VoiceCandidate {
+                index: 3,
+                name: "Samantha".into(),
+                language: "en-US".into(),
+                quality: 1,
+                novelty: false,
+            },
+        ];
+        assert_eq!(pick_best_voice(&list, "zh"), Some(2));
+        assert_eq!(pick_best_voice(&list, "en"), Some(3));
     }
 }

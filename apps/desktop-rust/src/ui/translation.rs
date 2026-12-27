@@ -95,17 +95,17 @@ impl Pane {
             pill_language_popup(&lang_bar, c, TARGET, rect(142., 0., 100., 28.), false);
         view.addSubview(&lang_bar);
 
-        // 右上角 App 图标按钮（点开设置）
+        // 右上角 App 图标按钮（点开设置；不原地 setSize 以免缩小全局 applicationIconImage 单例）
         let logo_btn = unsafe {
             NSButton::buttonWithTitle_target_action(&s(""), Some(c), Some(sel!(action:)), mtm)
         };
         logo_btn.setBordered(false);
         logo_btn.setImagePosition(NSCellImagePosition::ImageOnly);
+        logo_btn.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
         let logo_img = app_icon_image(mtm);
-        logo_img.setSize(NSSize::new(26., 26.));
         logo_btn.setImage(Some(&logo_img));
         logo_btn.setTag(SETTINGS);
-        logo_btn.setFrame(rect(width - 42., height - 37., 28., 28.));
+        logo_btn.setFrame(rect(width - 42., height - 37., 26., 26.));
         logo_btn.setAutoresizingMask(Mask::ViewMinXMargin | Mask::ViewMinYMargin);
         logo_btn.setToolTip(Some(&s("设置（⌘,）")));
         view.addSubview(&logo_btn);
@@ -167,11 +167,7 @@ impl Pane {
         clear_btn.setToolTip(Some(&s("清空")));
         clear_btn.setHidden(true);
 
-        let input = Editor::file_drop(&sv, rect(4., 36., card_w - 8., card_h - 74.), true, c);
-        input
-            .scroll
-            .setAutoresizingMask(Mask::ViewWidthSizable | Mask::ViewHeightSizable);
-
+        // 占位提示先于透明输入框加入视图层，确保点击首行直接聚焦输入框
         let source_placeholder = label_styled(
             &sv,
             "粘贴或输入要翻译的文字，空行分段",
@@ -181,6 +177,11 @@ impl Pane {
             &NSColor::tertiaryLabelColor(),
         );
         source_placeholder.setAutoresizingMask(Mask::ViewWidthSizable | Mask::ViewMinYMargin);
+
+        let input = Editor::file_drop(&sv, rect(4., 36., card_w - 8., card_h - 74.), true, c);
+        input
+            .scroll
+            .setAutoresizingMask(Mask::ViewWidthSizable | Mask::ViewHeightSizable);
 
         // 左卡底栏（34pt）：文件拖入提示 + 翻译 ⌘↩
         let file_icon = icon_view(
@@ -600,8 +601,10 @@ impl Pane {
                 t_lbl.setStringValue(&s(t));
                 d_lbl.setStringValue(&s(detail.unwrap_or("")));
                 box_v.setHidden(false);
+                self.output.scroll.setHidden(true);
             } else {
                 box_v.setHidden(true);
+                self.output.scroll.setHidden(false);
             }
         }
         if let Some(dot) = &self.card_dot {
@@ -615,6 +618,16 @@ impl Pane {
         self.refresh_chrome();
     }
 
+    pub fn set_card_error(&self, message: &str) {
+        self.set_error(Some("取词失败"), Some(message));
+        self.output.set(message);
+        self.message("Esc 关闭");
+    }
+
+    pub fn clear_memo(&mut self) {
+        self.translation.clear_memo();
+    }
+
     pub fn message(&self, text: &str) {
         if self.source.is_none() && text.is_empty() {
             self.progress.setStringValue(&s("Esc 关闭"));
@@ -623,6 +636,7 @@ impl Pane {
         }
     }
 
+    #[cfg(debug_assertions)]
     pub fn preview(&mut self, text: &str, error: bool) {
         self.preview_with_output(text, None, error);
     }
@@ -677,6 +691,7 @@ impl Pane {
         self.translation.original.clear();
         self.translation.result.clear();
         self.translation.errors.clear();
+        self.translation.clear_memo();
         self.ranges = Default::default();
         self.anchors = Default::default();
         self.pending = None;
@@ -737,7 +752,12 @@ impl Pane {
                 self.refresh_chrome();
                 self.schedule(Duration::ZERO);
             }
-            SOURCE | TARGET | CARD_TARGET | RETRY => {
+            RETRY => {
+                self.translation.clear_memo();
+                self.refresh_chrome();
+                self.schedule(Duration::ZERO);
+            }
+            SOURCE | TARGET | CARD_TARGET => {
                 self.refresh_chrome();
                 self.schedule(Duration::ZERO);
             }
@@ -767,7 +787,7 @@ impl Pane {
         self.refresh_chrome();
     }
 
-    fn begin(&mut self, rt: &Runtime, host: Option<&Host>) {
+    fn begin(&mut self, rt: &Runtime, host: Option<&HostInfo>) {
         let (source, target) = self.languages();
         let resolved = data::resolve_target(source, target, &self.previous);
         self.resolved_target = resolved;
@@ -805,6 +825,7 @@ impl Pane {
         let old = self.output.offset();
         self.output.set(&self.translation.output(true));
         self.output.scroll_to(old);
+        self.scroll.1 = self.output.offset();
         self.copy.setEnabled(finished && done > 0);
         let auto_prefix = if self.languages().1 == "auto" {
             format!("译为{} · ", data::language_name(self.resolved_target))
@@ -905,7 +926,7 @@ impl Pane {
         self.scroll = (self.input.offset(), self.output.offset());
     }
 
-    pub fn tick(&mut self, rt: &Runtime, host: Option<&Host>) {
+    pub fn tick(&mut self, rt: &Runtime, host: Option<&HostInfo>) {
         if self.copied_until.is_some_and(|t| Instant::now() >= t) {
             self.copied_until = None;
             if let Some(img) = sf_icon("square.on.square", 13., unsafe { NSFontWeightRegular }) {
@@ -1135,7 +1156,7 @@ impl FilePane {
     fn reset(&mut self) {
         self.job.cancel();
         self.result = None;
-        set_soft_button_enabled(&self.translate, true);
+        set_soft_button_enabled(&self.translate, self.doc.is_some());
         self.bilingual.setEnabled(true);
         set_soft_button_enabled(&self.cancel, false);
         set_soft_button_enabled(&self.save, false);
@@ -1184,6 +1205,7 @@ impl FilePane {
                     "建议输出到 {}\n点击「开始翻译」处理文档。",
                     out.file_name().unwrap_or_default().to_string_lossy()
                 )));
+                set_soft_button_enabled(&self.translate, true);
                 Some(doc)
             }
             Err(e) => {
@@ -1216,7 +1238,7 @@ impl FilePane {
         &mut self,
         tag: isize,
         rt: &Runtime,
-        host: Option<&Host>,
+        host: Option<&HostInfo>,
         defaults: Option<&NSUserDefaults>,
     ) {
         let bilingual = self.bilingual.state() == NSControlStateValueOn;

@@ -16,7 +16,7 @@ export interface CacheKeyInput {
 export async function cacheKey(input: CacheKeyInput): Promise<string> {
   const terms = [...input.glossary]
     .map((e) => [e.from.trim(), e.to.trim()])
-    .sort(([a = ""], [b = ""]) => a.localeCompare(b));
+    .sort(([a = ""], [b = ""]) => a.localeCompare(b, "en-US"));
   const material = JSON.stringify([
     input.promptVersion ?? PROMPT_VERSION,
     input.model,

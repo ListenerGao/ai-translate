@@ -107,10 +107,13 @@ export class BlockFinder {
     return k;
   }
 
-  /** 文字所在的段落：往上越过行内元素，停在第一个块上；碰到 flex / grid 容器或隐藏元素则不算 */
+  /** 文字所在的段落：往上越过行内元素，停在第一个块上；碰到排除元素、flex / grid 容器或隐藏元素则不算 */
   blockOf(node: Text): HTMLElement | null {
     let el = node.parentElement;
-    while (el !== null && this.kind(el) === "inline") el = el.parentElement;
+    while (el !== null && this.kind(el) === "inline") {
+      if (el.matches(EXCLUDED_ANCESTORS) || el.tagName.toUpperCase() === "AIT-TRANSLATION") return null;
+      el = el.parentElement;
+    }
     if (el === null || el === document.body || el === document.documentElement) return null;
     return this.kind(el) === "block" ? el : null;
   }
@@ -137,9 +140,12 @@ export class BlockFinder {
         if (node.nodeType !== Node.ELEMENT_NODE) continue;
         const child = node as Element;
         const tag = child.tagName.toUpperCase();
+        if (tag === "AIT-TRANSLATION") continue;
         if (tag === "BR") out.push(atom(child, " "));
         else if (this.kind(child) !== "inline") continue;
-        else if (MARKUP_ATOMS.has(tag)) out.push(atom(child, child.textContent ?? ""));
+        else if (MARKUP_ATOMS.has(tag) && !child.matches("[data-ait-skip], [aria-hidden='true']")) {
+          out.push(atom(child, child.textContent ?? ""));
+        } else if (child.matches(EXCLUDED_ANCESTORS)) continue;
         else if (MARKUP_TAGS.has(tag)) {
           const id = next++;
           const children = rec(child);

@@ -87,7 +87,11 @@ pub fn matching(text: &str, entries: &[Entry]) -> Vec<Entry> {
     entries
         .iter()
         .filter(|entry| {
-            let term: String = entry.from.chars().map(fold).collect();
+            let trimmed = trim(&entry.from);
+            if trimmed.is_empty() {
+                return false;
+            }
+            let term: String = trimmed.chars().map(fold).collect();
             let starts_word = term.starts_with(word);
             let ends_word = term.ends_with(word);
             let mut offset = 0;

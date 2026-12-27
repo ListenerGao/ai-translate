@@ -62,14 +62,28 @@ pub fn to_tagged(nodes: &[Node]) -> String {
 }
 
 pub fn can_use_markup(nodes: &[Node]) -> bool {
-    fn count(nodes: &[Node]) -> usize {
+    fn count(nodes: &[Node], plain: &mut String) -> usize {
         let mut total = 0;
         for node in nodes {
             total += match node {
-                Node::Text { text } if MARKER.is_match(text) => return MAX_MARKERS + 1,
-                Node::Text { .. } => 0,
-                Node::Atom { .. } => 1,
-                Node::Tag { children, .. } => 2 + count(children),
+                Node::Text { text } => {
+                    if MARKER.is_match(text) {
+                        return MAX_MARKERS + 1;
+                    }
+                    plain.push_str(text);
+                    0
+                }
+                Node::Atom { .. } => {
+                    // 原子节点打断两侧相邻纯文本，防止误报
+                    plain.push('\0');
+                    1
+                }
+                Node::Tag { children, .. } => {
+                    plain.push('\0');
+                    let inner = count(children, plain);
+                    plain.push('\0');
+                    2 + inner
+                }
             };
             if total > MAX_MARKERS {
                 break;
@@ -77,7 +91,9 @@ pub fn can_use_markup(nodes: &[Node]) -> bool {
         }
         total
     }
-    (1..=MAX_MARKERS).contains(&count(nodes))
+    let mut plain = String::new();
+    let total = count(nodes, &mut plain);
+    (1..=MAX_MARKERS).contains(&total) && !MARKER.is_match(&plain)
 }
 
 pub fn markers(text: &str) -> Vec<&str> {

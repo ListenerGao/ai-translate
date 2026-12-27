@@ -95,7 +95,91 @@ enum Token<'a> {
     },
 }
 
-fn token(text: &str, previous: Option<char>) -> Option<Token<'_>> {
+use std::collections::HashMap;
+
+struct ScanCache {
+    brackets: Option<HashMap<usize, usize>>,
+    parens: Option<HashMap<usize, usize>>,
+    no_backtick_len: [bool; 8],
+    no_emph: [bool; 5],
+}
+
+fn precompute_pairs(text: &str, open: char, close: char) -> HashMap<usize, usize> {
+    let mut stack = Vec::new();
+    let mut pairs = HashMap::new();
+    let mut pos = 0;
+    while pos < text.len() {
+        let part = &text[pos..];
+        let Some(ch) = part.chars().next() else {
+            break;
+        };
+        if ch == '\\' {
+            pos += ch.len_utf8();
+            if let Some(next) = text[pos..].chars().next() {
+                pos += next.len_utf8();
+            }
+        } else if ch == BACKTICK {
+            pos += code_end(part).unwrap_or(1);
+        } else if ch == open {
+            stack.push(pos);
+            pos += ch.len_utf8();
+        } else if ch == close {
+            if let Some(start) = stack.pop() {
+                pairs.insert(start, pos);
+            }
+            pos += ch.len_utf8();
+        } else {
+            pos += ch.len_utf8();
+        }
+    }
+    pairs
+}
+
+impl ScanCache {
+    fn new(full: &str) -> Self {
+        let precompute = full.len() > 256;
+        Self {
+            brackets: precompute.then(|| precompute_pairs(full, '[', ']')),
+            parens: precompute.then(|| precompute_pairs(full, '(', ')')),
+            no_backtick_len: [false; 8],
+            no_emph: [false; 5],
+        }
+    }
+
+    fn closing_bracket(&self, text: &str, abs_pos: usize) -> Option<usize> {
+        if let Some(map) = &self.brackets {
+            map.get(&abs_pos).map(|&end| end - abs_pos)
+        } else {
+            closing(text, '[', ']')
+        }
+    }
+
+    fn closing_paren(&self, text: &str, abs_pos: usize) -> Option<usize> {
+        if let Some(map) = &self.parens {
+            map.get(&abs_pos).map(|&end| end - abs_pos)
+        } else {
+            closing(text, '(', ')')
+        }
+    }
+
+    fn emph_index(mark: &str) -> Option<usize> {
+        match mark {
+            "**" => Some(0),
+            "__" => Some(1),
+            "~~" => Some(2),
+            "*" => Some(3),
+            "_" => Some(4),
+            _ => None,
+        }
+    }
+}
+
+fn token<'a>(
+    text: &'a str,
+    pos: usize,
+    previous: Option<char>,
+    cache: &mut ScanCache,
+) -> Option<Token<'a>> {
     let ch = text.chars().next()?;
     if ch == '\\' && text[1..].chars().next()?.is_ascii_punctuation() {
         return Some(Token::Atom {
@@ -104,8 +188,16 @@ fn token(text: &str, previous: Option<char>) -> Option<Token<'_>> {
         });
     }
     if ch == BACKTICK {
-        let end = code_end(text)?;
         let size = run(text, BACKTICK);
+        if size < cache.no_backtick_len.len() && cache.no_backtick_len[size] {
+            return None;
+        }
+        let Some(end) = code_end(text) else {
+            if size < cache.no_backtick_len.len() {
+                cache.no_backtick_len[size] = true;
+            }
+            return None;
+        };
         return Some(Token::Atom {
             raw: &text[..end],
             plain: trim(&text[size..end - size]),
@@ -122,10 +214,11 @@ fn token(text: &str, previous: Option<char>) -> Option<Token<'_>> {
     let image = text.starts_with("![");
     if image || ch == '[' {
         let start = usize::from(image);
-        let bracket = start + closing(&text[start..], '[', ']')?;
+        let rel_bracket = cache.closing_bracket(&text[start..], pos + start)?;
+        let bracket = start + rel_bracket;
         let tail = &text[bracket + 1..];
         let end = if tail.starts_with('(') {
-            closing(tail, '(', ')')?
+            cache.closing_paren(tail, pos + bracket + 1)?
         } else if !image && tail.starts_with('[') {
             tail.find(']')?
         } else {
@@ -153,7 +246,16 @@ fn token(text: &str, previous: Option<char>) -> Option<Token<'_>> {
     {
         return None;
     }
-    let end = emphasis_end(text, mark)?;
+    let idx = ScanCache::emph_index(mark);
+    if idx.is_some_and(|i| cache.no_emph[i]) {
+        return None;
+    }
+    let Some(end) = emphasis_end(text, mark) else {
+        if let Some(i) = idx {
+            cache.no_emph[i] = true;
+        }
+        return None;
+    };
     Some(Token::Tag {
         open: mark,
         inner: &text[mark.len()..end],
@@ -166,10 +268,11 @@ pub fn parse(text: &str, syntax: &mut Vec<Syntax>, depth: usize) -> Vec<Node> {
     let mut nodes = Vec::new();
     let mut start = 0;
     let mut pos = 0;
+    let mut cache = ScanCache::new(text);
     while pos < text.len() && depth < 128 {
         let part = &text[pos..];
         let ch = part.chars().next().unwrap();
-        let Some(token) = token(part, text[..pos].chars().next_back()) else {
+        let Some(token) = token(part, pos, text[..pos].chars().next_back(), &mut cache) else {
             pos += if matches!(ch, '*' | '_' | '~' | BACKTICK) {
                 run(part, ch)
             } else {

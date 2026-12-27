@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub const GENERAL: isize = 40;
+const SHORTCUTS: isize = 41;
 const GLOSSARY: isize = 42;
 pub const MODELS: isize = 44;
 pub const ABOUT_PAGE: isize = 45;
@@ -17,8 +18,8 @@ const COPY_KEY: isize = 50;
 const APPLY_MIRROR: isize = 51;
 const KEY1: isize = 56;
 const KEY2: isize = 57;
-const RESET_KEY1: isize = 58;
-const RESET_KEY2: isize = 59;
+pub const RESET_KEY1: isize = 58;
+pub const RESET_KEY2: isize = 59;
 const INSTALL_CLI: isize = 61;
 const LOGIN: isize = 62;
 const OPEN_AX: isize = 63;
@@ -74,6 +75,9 @@ pub struct Settings {
     service_cache: Retained<NSTextField>,
     shortcuts: [Retained<NSButton>; 2],
     shortcut_boxes: [Retained<NSBox>; 2],
+    ax_granted_icon: Retained<NSImageView>,
+    ax_granted_label: Retained<NSTextField>,
+    ax_open_box: Retained<NSBox>,
     controller: objc2::rc::Weak<Controller>,
     recording: Option<(usize, Retained<AnyObject>)>,
     glossary: Editor,
@@ -83,6 +87,7 @@ pub struct Settings {
     models_doc: Retained<FlippedView>,
     mirror_value: String,
     mirror_input: Option<Retained<NSTextField>>,
+    download_pct_label: Option<Retained<NSTextField>>,
     local_models: Value,
     remote_models: Option<Vec<Value>>,
     remote_error: Option<String>,
@@ -90,8 +95,11 @@ pub struct Settings {
     downloading: Option<(String, u64, u64)>,
     switching: Option<String>,
     remote_job: Job,
+    download_job: Job,
     job: Job,
     operation: isize,
+    invalidate_memo: bool,
+    keep_message_on_models: bool,
 }
 
 fn page_heading(view: &NSView, title: &str, h: f64) {
@@ -481,33 +489,34 @@ impl Settings {
             12.,
             &NSColor::secondaryLabelColor(),
         );
-        if system::trusted() {
-            icon_view(
-                &axv,
-                "checkmark.circle.fill",
-                14.,
-                unsafe { NSFontWeightMedium },
-                &NSColor::systemGreenColor(),
-                rect(cw - 84., 35., 16., 16.),
-            );
-            label_styled(
-                &axv,
-                "已授权",
-                rect(cw - 64., 34., 48., 18.),
-                13.,
-                unsafe { NSFontWeightMedium },
-                &NSColor::systemGreenColor(),
-            );
-        } else {
-            soft_button(
-                &axv,
-                c,
-                "打开系统设置",
-                OPEN_AX,
-                rect(cw - 124., 29., 106., 28.),
-                true,
-            );
-        }
+        let ax_granted_icon = icon_view(
+            &axv,
+            "checkmark.circle.fill",
+            14.,
+            unsafe { NSFontWeightMedium },
+            &NSColor::systemGreenColor(),
+            rect(cw - 84., 35., 16., 16.),
+        );
+        let ax_granted_label = label_styled(
+            &axv,
+            "已授权",
+            rect(cw - 64., 34., 48., 18.),
+            13.,
+            unsafe { NSFontWeightMedium },
+            &NSColor::systemGreenColor(),
+        );
+        let (ax_open_box, _) = soft_button(
+            &axv,
+            c,
+            "打开系统设置",
+            OPEN_AX,
+            rect(cw - 124., 29., 106., 28.),
+            true,
+        );
+        let ax_trusted = system::trusted();
+        ax_granted_icon.setHidden(!ax_trusted);
+        ax_granted_label.setHidden(!ax_trusted);
+        ax_open_box.setHidden(ax_trusted);
 
         // =====================================================================
         // 页 2：术语表
@@ -797,6 +806,9 @@ impl Settings {
             service_cache,
             shortcuts: s_btns.try_into().unwrap(),
             shortcut_boxes: s_boxes.try_into().unwrap(),
+            ax_granted_icon,
+            ax_granted_label,
+            ax_open_box,
             controller: objc2::rc::Weak::new(c),
             recording: None,
             glossary,
@@ -805,6 +817,7 @@ impl Settings {
             models_doc,
             mirror_value,
             mirror_input: None,
+            download_pct_label: None,
             local_models: Value::Null,
             remote_models: None,
             remote_error: None,
@@ -812,8 +825,11 @@ impl Settings {
             downloading: None,
             switching: None,
             remote_job: Job::default(),
+            download_job: Job::default(),
             job: Job::default(),
             operation: 0,
+            invalidate_memo: false,
+            keep_message_on_models: false,
         };
         settings.select(GENERAL);
         settings.rebuild_models_ui();
@@ -913,6 +929,7 @@ impl Settings {
         let download_start = self.model_rows.len();
         self.model_rows.extend(downloadable.iter().cloned());
 
+        self.download_pct_label = None;
         // 清空旧子视图并按 FlippedView 顶部向下坐标系重新构建
         let doc_view: &NSView = &self.models_doc;
         let old_subs: Vec<Retained<NSView>> = doc_view.subviews().iter().collect();
@@ -1087,7 +1104,11 @@ impl Settings {
                 if idx > 0 {
                     divider(&dv, rect(18., top_y + row_h, cw - 36., 1.));
                 }
-                self.render_model_row(&dv, &controller, item, global_i, top_y, cw, pinned);
+                if let Some(pct_lbl) =
+                    self.render_model_row(&dv, &controller, item, global_i, top_y, cw, pinned)
+                {
+                    self.download_pct_label = Some(pct_lbl);
+                }
             }
         }
         y += dl_h + 8.;
@@ -1202,7 +1223,7 @@ impl Settings {
         bottom_y: f64,
         cw: f64,
         pinned: bool,
-    ) {
+    ) -> Option<Retained<NSTextField>> {
         // 左侧：量化版本名 + 简明说明
         label_styled(
             parent,
@@ -1252,7 +1273,7 @@ impl Settings {
                 &brand_text_color(),
             );
             lbl.setAlignment(NSTextAlignment::Right);
-            return;
+            return None;
         }
 
         if item.installed {
@@ -1321,6 +1342,7 @@ impl Settings {
                 rect(cw - 76., bottom_y + 16., 58., 28.),
                 false,
             );
+            return Some(pct_lbl);
         } else if item.partial > 0 {
             let pct = if item.size > 0 {
                 ((item.partial as f64 / item.size as f64) * 100.0).min(99.0) as u64
@@ -1360,6 +1382,7 @@ impl Settings {
             );
             set_soft_button_enabled(&dl_btn, active_dl.is_none());
         }
+        None
     }
 
     fn fetch_remote_models(&mut self, rt: &Runtime) {
@@ -1421,11 +1444,22 @@ impl Settings {
             NSControlStateValueOff
         });
         let tip = match state {
-            None => "将 AI Translate 安装到 ~/Applications 后才能设置",
+            None => "将 AI Translate 拖进「应用程序」文件夹后才能设置",
             Some(2) => "请在「系统设置 → 通用 → 登录项」中允许 AI Translate",
             _ => "登录后自动常驻菜单栏，按快捷键即可随时划词翻译",
         };
         self.login_caption.setStringValue(&s(tip));
+    }
+
+    fn refresh_accessibility(&self) {
+        let trusted = system::trusted();
+        self.ax_granted_icon.setHidden(!trusted);
+        self.ax_granted_label.setHidden(!trusted);
+        self.ax_open_box.setHidden(trusted);
+    }
+
+    pub fn take_cache_invalidation(&mut self) -> bool {
+        std::mem::take(&mut self.invalidate_memo)
     }
 
     fn message(&self, text: &str) {
@@ -1520,8 +1554,11 @@ impl Settings {
         }
     }
 
-    pub fn show(&mut self, rt: &Runtime, host: Option<&Host>, page: isize) {
+    pub fn show(&mut self, rt: &Runtime, host: Option<&HostInfo>, page: isize) {
         self.select(page);
+        if page == SHORTCUTS {
+            self.refresh_accessibility();
+        }
         show(&self.window);
         if page == MODELS {
             if !self.job.running() {
@@ -1608,9 +1645,11 @@ impl Settings {
                 return true;
             };
             let current = system::stored_combo(defaults, index);
-            if current.as_ref().is_some_and(|existing| {
-                existing.key_code == combo.key_code && existing.modifiers == combo.modifiers
-            }) {
+            if keys.is_registered(index)
+                && current.as_ref().is_some_and(|existing| {
+                    existing.key_code == combo.key_code && existing.modifiers == combo.modifiers
+                })
+            {
                 self.cancel_recording(defaults);
                 return true;
             }
@@ -1667,7 +1706,7 @@ impl Settings {
         &mut self,
         tag: isize,
         rt: &Runtime,
-        host: Option<&Host>,
+        host: Option<&HostInfo>,
         defaults: Option<&NSUserDefaults>,
     ) {
         if let Some(defaults) = defaults {
@@ -1677,6 +1716,9 @@ impl Settings {
             self.select(tag);
             if tag == GENERAL && defaults.is_some() {
                 self.refresh_login();
+            }
+            if tag == SHORTCUTS {
+                self.refresh_accessibility();
             }
             if tag == MODELS {
                 if self.remote_models.is_none() && !self.remote_job.running() {
@@ -1728,11 +1770,26 @@ impl Settings {
         if tag == APPLY_MIRROR {
             if let Some(input) = &self.mirror_input {
                 let text = input.stringValue().to_string().trim().to_owned();
-                if !text.is_empty() {
-                    self.mirror_value = text.clone();
+                if text.is_empty() {
+                    self.mirror_value = "https://huggingface.co".to_owned();
+                    input.setStringValue(&s(&self.mirror_value));
                     if let Some(d) = defaults {
-                        unsafe {
-                            d.setObject_forKey(Some(&s(&text)), &s("modelEndpoint"));
+                        d.removeObjectForKey(&s("modelEndpoint"));
+                    }
+                } else {
+                    match download::validate_mirror(&text) {
+                        Ok(valid) => {
+                            self.mirror_value = valid.clone();
+                            input.setStringValue(&s(&valid));
+                            if let Some(d) = defaults {
+                                unsafe {
+                                    d.setObject_forKey(Some(&s(&valid)), &s("modelEndpoint"));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.message(&e);
+                            return;
                         }
                     }
                 }
@@ -1741,7 +1798,7 @@ impl Settings {
             return;
         }
         if tag == MODEL_STOP && self.downloading.is_some() {
-            self.job.cancel();
+            self.download_job.cancel();
             self.downloading = None;
             self.message("下载已暂停，可随时从断点继续。");
             self.rebuild_models_ui();
@@ -1749,7 +1806,7 @@ impl Settings {
             return;
         }
         if (MODEL_DL_BASE..MODEL_STOP).contains(&tag) {
-            if self.job.running() {
+            if self.download_job.running() {
                 return;
             }
             let idx = (tag - MODEL_DL_BASE) as usize;
@@ -1759,8 +1816,7 @@ impl Settings {
             let endpoint = self.mirror_value.clone();
             let name = item.quant.clone();
             self.downloading = Some((name.clone(), item.partial, item.size));
-            self.operation = tag;
-            self.job.start(rt, |tx| async move {
+            self.download_job.start(rt, |tx| async move {
                 download::download(&endpoint, &runtime::home(), &name, tx).await?;
                 Ok(Event::Downloaded(name))
             });
@@ -1775,6 +1831,13 @@ impl Settings {
                 return;
             };
             if !item.installed && item.partial > 0 {
+                if self
+                    .downloading
+                    .as_ref()
+                    .is_some_and(|(q, _, _)| q == &item.quant)
+                {
+                    return;
+                }
                 let alert = NSAlert::new(self.window.mtm());
                 alert.setMessageText(&s(&format!("删掉 {} 下到一半的文件？", item.quant)));
                 alert.setInformativeText(&s("删掉后需要从头下载。"));
@@ -1855,23 +1918,23 @@ impl Settings {
             return;
         }
 
-        if self.job.running() || tag == TARGET {
-            return;
-        }
-        let Some(host) = host else {
-            self.message("本机服务未连接");
-            return;
-        };
-        let client = host.client.clone();
-        self.operation = tag;
+        // 本地同步动作不受异步任务（如模型下载/拉取列表）阻塞
         match tag {
             COPY_URL => {
-                system::copy(&client.address);
+                let Some(host) = host else {
+                    self.message("本机服务未连接");
+                    return;
+                };
+                system::copy(&host.client.address);
                 self.message("已复制服务地址");
                 return;
             }
             COPY_KEY => {
-                match client.key() {
+                let Some(host) = host else {
+                    self.message("本机服务未连接");
+                    return;
+                };
+                match host.client.key() {
                     Ok(key) => {
                         system::copy(&key);
                         self.message("已复制密钥");
@@ -1884,10 +1947,15 @@ impl Settings {
                 if defaults.is_none() {
                     return;
                 }
+                let Some(host) = host else {
+                    self.message("本机服务未连接");
+                    return;
+                };
                 let alert = NSAlert::new(self.window.mtm());
                 alert.setMessageText(&s("安装命令行工具 ait？"));
-                alert
-                    .setInformativeText(&s("将在 ~/.local/bin/ait 创建启动脚本。已有入口会保留。"));
+                alert.setInformativeText(&s(
+                    "将在 ~/.local/bin/ait 创建或更新启动脚本，非本应用创建的文件不会被覆盖。",
+                ));
                 alert.addButtonWithTitle(&s("取消"));
                 alert.addButtonWithTitle(&s("安装"));
                 if alert.runModal() == NSAlertSecondButtonReturn {
@@ -1901,14 +1969,37 @@ impl Settings {
                 }
                 return;
             }
+            _ => {}
+        }
+
+        if self.job.running() || tag == TARGET {
+            return;
+        }
+        let Some(host) = host else {
+            self.message("本机服务未连接");
+            return;
+        };
+        let client = host.client.clone();
+        self.operation = tag;
+        match tag {
             GLOSSARY | RELOAD => {
-                if self
+                let dirty = self
                     .loaded
                     .as_ref()
-                    .is_some_and(|old| *old != self.glossary.get())
-                {
-                    self.message("术语表有未保存的修改，请先保存。");
-                    return;
+                    .is_some_and(|old| *old != self.glossary.get());
+                if dirty {
+                    if tag == GLOSSARY {
+                        self.message("术语表有未保存的修改，请先保存。");
+                        return;
+                    }
+                    let alert = NSAlert::new(self.window.mtm());
+                    alert.setMessageText(&s("放弃未保存的修改并重新读取术语表？"));
+                    alert.setInformativeText(&s("当前编辑区里尚未保存的内容将会丢失。"));
+                    alert.addButtonWithTitle(&s("取消"));
+                    alert.addButtonWithTitle(&s("重新读取"));
+                    if alert.runModal() != NSAlertSecondButtonReturn {
+                        return;
+                    }
                 }
                 self.job.start(rt, |_| async move {
                     client.glossary().await.map(Event::Glossary)
@@ -1940,6 +2031,7 @@ impl Settings {
         keys: &mut system::Hotkeys,
         defaults: &NSUserDefaults,
     ) {
+        self.cancel_recording(defaults);
         if tag == RESET_KEY1 {
             self.reset_hotkey(0, keys, defaults);
         } else if tag == RESET_KEY2 {
@@ -1947,7 +2039,12 @@ impl Settings {
         }
     }
 
-    pub fn tick(&mut self, rt: &Runtime, host: Option<&Host>, defaults: Option<&NSUserDefaults>) {
+    pub fn tick(
+        &mut self,
+        rt: &Runtime,
+        host: Option<&HostInfo>,
+        defaults: Option<&NSUserDefaults>,
+    ) {
         if self.recording.is_some()
             && !self.window.isKeyWindow()
             && let Some(defaults) = defaults
@@ -1968,31 +2065,26 @@ impl Settings {
                 self.rebuild_models_ui();
             }
         }
-        let mut last_pct: Option<u64> = self
-            .downloading
-            .as_ref()
-            .map(|(_, d, t)| (*d * 100).checked_div(*t).unwrap_or(0));
-        while let Some(event) = self.job.receive() {
+        // 独立的模型下载任务循环：原地更新百分比标签，避免频繁销毁重建整个模型页
+        while let Some(event) = self.download_job.receive() {
             match event {
-                Event::Glossary(value) => {
-                    self.glossary.set(&value);
-                    self.loaded = Some(value);
-                    self.message("");
-                }
-                Event::Saved => {
-                    self.loaded = Some(self.glossary.get());
-                    self.message("术语表已保存");
-                }
-                Event::Models(value) => {
-                    self.local_models = value;
-                    self.switching = None;
-                    self.rebuild_models_ui();
-                    self.message("");
-                }
                 Event::Downloaded(name) => {
                     self.downloading = None;
                     self.message(&format!("{name} 已下载并校验通过"));
-                    self.action(MODELS, rt, host, None);
+                    self.rebuild_models_ui();
+                    if let Some(host) = host
+                        && !self.job.running()
+                    {
+                        self.keep_message_on_models = true;
+                        let client = host.client.clone();
+                        self.operation = MODELS;
+                        self.job.start(rt, |_| async move {
+                            client
+                                .call(Method::GET, "/api/models", None)
+                                .await
+                                .map(Event::Models)
+                        });
+                    }
                 }
                 Event::DownloadProgress(done, total) => {
                     let info = if let Some((q, d, t)) = &mut self.downloading {
@@ -2009,15 +2101,46 @@ impl Settings {
                             format_bytes(done),
                             format_bytes(total)
                         ));
-                        if last_pct != Some(pct) {
-                            last_pct = Some(pct);
-                            self.rebuild_models_ui();
+                        if let Some(lbl) = &self.download_pct_label {
+                            lbl.setStringValue(&s(&format!("{pct}%")));
                         }
                     }
                 }
                 Event::Failed(error) => {
                     self.downloading = None;
+                    self.rebuild_models_ui();
+                    self.message(&error);
+                }
+                _ => {}
+            }
+        }
+        while let Some(event) = self.job.receive() {
+            match event {
+                Event::Glossary(value) => {
+                    self.glossary.set(&value);
+                    self.loaded = Some(value);
+                    self.message("");
+                }
+                Event::Saved => {
+                    self.loaded = Some(self.glossary.get());
+                    self.invalidate_memo = true;
+                    self.message("术语表已保存");
+                }
+                Event::Models(value) => {
+                    let switched = self.switching.is_some();
+                    self.local_models = value;
                     self.switching = None;
+                    if switched {
+                        self.invalidate_memo = true;
+                    }
+                    self.rebuild_models_ui();
+                    if !std::mem::take(&mut self.keep_message_on_models) {
+                        self.message("");
+                    }
+                }
+                Event::Failed(error) => {
+                    self.switching = None;
+                    self.keep_message_on_models = false;
                     self.rebuild_models_ui();
                     self.message(&error);
                 }
@@ -2148,6 +2271,6 @@ fn app_version_text() -> String {
     };
     let ver =
         read("CFBundleShortVersionString").unwrap_or_else(|| env!("CARGO_PKG_VERSION").into());
-    let build = read("CFBundleVersion").unwrap_or_else(|| "10".into());
+    let build = read("CFBundleVersion").unwrap_or_else(|| "11".into());
     format!("V{ver} (Build {build})")
 }

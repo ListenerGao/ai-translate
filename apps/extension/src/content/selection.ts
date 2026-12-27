@@ -103,6 +103,7 @@ const STYLE = `
 
 export class SelectionTranslator {
   #enabled = false;
+  #disposed = false;
   /** 设置里的目标语言 */
   #target = "zh";
   /** 卡片里临时选的目标语言，本页有效；null 表示跟随设置 */
@@ -130,11 +131,13 @@ export class SelectionTranslator {
   }
 
   dispose(): void {
+    this.#disposed = true;
     chrome.storage.onChanged.removeListener(this.#onSettings);
     this.#apply(false, this.#target);
   }
 
   #apply(enabled: boolean, target: string): void {
+    if (this.#disposed && enabled) return;
     if (target !== this.#target) this.#cardTarget = null; // 设置里改了目标语言：卡片跟着用新的
     this.#target = target;
     if (enabled === this.#enabled) return;
@@ -185,7 +188,8 @@ export class SelectionTranslator {
     if (!this.#pinned) this.#closeCard();
   };
 
-  #onScroll = (): void => {
+  #onScroll = (event: Event): void => {
+    if (this.#inside(event)) return;
     this.#closeLanguages();
     this.#hideTools();
     if (!this.#pinned) this.#closeCard();
@@ -490,8 +494,13 @@ export class SelectionTranslator {
 
   /** 朗读用的语言：检测结果可靠就用它；单个词常常测不准，退回网页声明的语言，再退回英语 */
   async #speechLanguage(text: string): Promise<string> {
-    // 工具条出来后插件被重新加载，检测会失败；朗读本身不靠插件，照样按网页语言读
-    const result = await chrome.i18n.detectLanguage(text).catch(() => null);
+    // 工具条出来后插件被重新加载，chrome.i18n.detectLanguage 可能同步抛异常；兜底按网页语言读
+    let result: chrome.i18n.LanguageDetectionResult | null = null;
+    try {
+      result = await chrome.i18n.detectLanguage(text);
+    } catch {
+      result = null;
+    }
     const top = result === null ? undefined : [...result.languages].sort((a, b) => b.percentage - a.percentage)[0];
     if (result?.isReliable && top !== undefined && top.percentage >= 50) return top.language;
     const page = document.documentElement.lang.toLowerCase().split("-")[0] ?? "";

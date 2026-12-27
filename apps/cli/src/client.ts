@@ -4,6 +4,7 @@ import {
   DEFAULT_ENDPOINT,
   DEFAULT_MODEL_ID,
   TranslateError,
+  checkLocalEndpoint,
   translateLines,
   type AitdConfig,
   type GlossaryEntry,
@@ -40,7 +41,9 @@ export function connect(env: NodeJS.ProcessEnv = process.env): Connection {
   const keyFile = join(home, "api-key");
   if (!existsSync(keyFile)) throw new CliError(EXIT.service, `找不到密钥文件 ${keyFile} ：先启动一次 aitd（npm run aitd）生成`);
   const apiKey = readFileSync(keyFile, "utf8").trim();
-  return { endpoint: env.AIT_URL ?? DEFAULT_ENDPOINT, apiKey, keyFile };
+  const checked = checkLocalEndpoint(env.AIT_URL ?? DEFAULT_ENDPOINT);
+  if (!checked.ok) throw new CliError(EXIT.service, `服务地址不对：${checked.reason}`);
+  return { endpoint: checked.base, apiKey, keyFile };
 }
 
 /** 连 aitd 出的错转成给人看的提示 */

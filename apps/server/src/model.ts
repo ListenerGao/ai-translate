@@ -3,6 +3,7 @@
 import {
   LlamaServerTranslator,
   TranslateError,
+  checkLocalEndpoint,
   getModelProfile,
   type ModelProfile,
   type TranslateRequest,
@@ -48,9 +49,11 @@ export class ExternalModel implements ModelBackend {
 
   constructor(options: { endpoint: string; apiKey: string; modelId?: string }) {
     this.profile = getModelProfile(options.modelId ?? "index-translate-2b");
-    this.#endpoint = options.endpoint;
-    // 服务地址只能是本机，由 LlamaServerTranslator 每次发送前校验
-    this.#translator = new LlamaServerTranslator({ endpoint: options.endpoint, apiKey: options.apiKey, profile: this.profile });
+    // 严格遵守红线：构造时即校验外部模型地址必须是本机，防止 status() 对外网发起请求
+    const checked = checkLocalEndpoint(options.endpoint);
+    if (!checked.ok) throw new TranslateError("endpoint", checked.reason);
+    this.#endpoint = checked.base;
+    this.#translator = new LlamaServerTranslator({ endpoint: checked.base, apiKey: options.apiKey, profile: this.profile });
   }
 
   async translator(): Promise<Translator> {
@@ -108,6 +111,7 @@ export class ManagedModel implements ModelBackend {
   #translator: LlamaServerTranslator | null = null;
   #starting: Promise<LlamaServerTranslator> | null = null;
   #stopping: Promise<void> | null = null;
+  #closing = false;
   /** 正在换模型文件（Goal 8）：这期间来的请求等换好再翻 */
   #switching: Promise<void> | null = null;
   #failures: number[] = [];
@@ -172,7 +176,7 @@ export class ManagedModel implements ModelBackend {
       this.#o.log?.("model-switch-failed", { from: from.quant, to: quant });
       Object.assign(this.#o, from);
       this.#failures = [];
-      await this.#ensureStarted().catch(() => undefined);
+      if (!this.#closing) await this.#ensureStarted().catch(() => undefined);
       throw err;
     }
   }
@@ -201,12 +205,13 @@ export class ManagedModel implements ModelBackend {
   }
 
   async close(): Promise<void> {
+    this.#closing = true;
     await this.#stop();
   }
 
   /** 提前把模型启动好（开机自启后延时调用），省掉第一次翻译的等待；已在运行或启动中时不重复启动，失败只记日志和状态 */
   async preload(): Promise<void> {
-    if (this.#stopping !== null || this.#switching !== null || this.#state === "ready") return;
+    if (this.#closing || this.#stopping !== null || this.#switching !== null || this.#state === "ready") return;
     this.#o.log?.("model-preload");
     await this.#ensureStarted().catch(() => undefined);
   }
@@ -217,6 +222,7 @@ export class ManagedModel implements ModelBackend {
   }
 
   #ensureStarted(): Promise<LlamaServerTranslator> {
+    if (this.#closing) return Promise.reject(new TranslateError("server", "模型服务正在停止"));
     this.#starting ??= this.#start().finally(() => (this.#starting = null));
     return this.#starting;
   }
@@ -386,9 +392,17 @@ export class ManagedModel implements ModelBackend {
       return;
     }
     if (!args.includes(this.#keyFile)) return;
-    process.kill(pid, "SIGTERM");
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      return;
+    }
     for (let i = 0; i < 50 && isAlive(pid); i++) await new Promise((r) => setTimeout(r, 100));
-    if (isAlive(pid)) process.kill(pid, "SIGKILL");
+    if (isAlive(pid)) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {}
+    }
     this.#o.log?.("model-orphan-killed");
   }
 }

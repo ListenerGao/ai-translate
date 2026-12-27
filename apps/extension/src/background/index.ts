@@ -10,10 +10,12 @@ import {
   type QueueItem,
   type RuntimeMessage,
   type SelectionResult,
+  type SiteStateAction,
+  type SiteStateResult,
   type TabCommand,
   type TabStatus,
 } from "../shared/messages.ts";
-import { flipDisplayMode, loadSettings, type Settings } from "../shared/settings.ts";
+import { flipDisplayMode, loadSettings, saveSettings, type Settings } from "../shared/settings.ts";
 
 let settingsMemo: Promise<Settings> | null = null;
 chrome.storage.onChanged.addListener((_changes, area) => {
@@ -39,18 +41,18 @@ function describe(err: unknown): { code: TranslateError["code"]; message: string
   return { code: e.code, message: e instanceof AitdError ? e.display : errorMessage(e.code, e.detail) };
 }
 
-/** 调度队列里的任务 id：段落 id 只在标签页内唯一 */
-const taskId = (tabId: number, segmentId: string) => `${tabId}:${segmentId}`;
+/** 调度队列里的任务 id：每个连接端口和每次划词使用独立前缀，避免断开端口误杀同页划词或新连接 */
+let portSeq = 0;
 
 /** 翻译一段；原文语言默认自动检测，target 不传就用设置里的目标语言 */
-async function translateSegment(tabId: number, segment: Segment, priority: number, signal?: AbortSignal, target?: string, source = "auto"): Promise<Outcome> {
+async function translateSegment(queueId: string, segment: Segment, priority: number, signal?: AbortSignal, target?: string, source = "auto"): Promise<Outcome> {
   const s = await getSettings();
   // 读设置期间可能已被撤销：这时任务还没进队列，撤销消息找不到它
   signal?.throwIfAborted();
   const translator = new AitdTranslator(s, priority);
   const request = { segments: [segment], source, target: target ?? s.target, model: s.modelId };
   return scheduler.enqueue({
-    id: taskId(tabId, segment.id),
+    id: queueId,
     priority,
     run: async (runSignal) => {
       for await (const r of translator.translate(request, runSignal)) return { text: r.text, cached: r.cached };
@@ -63,6 +65,8 @@ chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== PAGE_PORT) return;
   const tabId = port.sender?.tab?.id;
   if (tabId === undefined) return;
+  const prefix = `p${++portSeq}:`;
+  const taskId = (segmentId: string) => `${prefix}${segmentId}`;
 
   let open = true;
   const post = (msg: BackgroundToPage) => {
@@ -81,7 +85,7 @@ chrome.runtime.onConnect.addListener((port) => {
     const controller = new AbortController();
     controllers.set(item.id, controller);
     const segment = { id: item.id, text: item.text, ...(item.markup === undefined ? {} : { markup: item.markup }) };
-    translateSegment(tabId, segment, item.priority, controller.signal, target, source)
+    translateSegment(taskId(item.id), segment, item.priority, controller.signal, target, source)
       .then((r) => post({ type: "result", id: item.id, text: r.text, cached: r.cached }))
       .catch((err: unknown) => {
         if (isAbortError(err)) return;
@@ -94,7 +98,7 @@ chrome.runtime.onConnect.addListener((port) => {
 
   const cancel = (id: string) => {
     controllers.get(id)?.abort();
-    scheduler.cancel(taskId(tabId, id));
+    scheduler.cancel(taskId(id));
   };
 
   port.onMessage.addListener((msg: PageToBackground) => {
@@ -106,7 +110,7 @@ chrome.runtime.onConnect.addListener((port) => {
         msg.ids.forEach(cancel);
         break;
       case "priority":
-        for (const u of msg.updates) scheduler.setPriority(taskId(tabId, u.id), u.priority);
+        for (const u of msg.updates) scheduler.setPriority(taskId(u.id), u.priority);
         break;
     }
   });
@@ -116,7 +120,7 @@ chrome.runtime.onConnect.addListener((port) => {
     void chrome.runtime.lastError;
     open = false;
     for (const c of controllers.values()) c.abort();
-    scheduler.cancelWhere((id) => id.startsWith(`${tabId}:`));
+    scheduler.cancelWhere((id) => id.startsWith(prefix));
   });
 });
 
@@ -136,30 +140,92 @@ async function toggleTab(tabId: number): Promise<TabStatus | undefined> {
 const SELECTION_PRIORITY = -1;
 let selectionSeq = 0;
 
-chrome.runtime.onMessage.addListener((msg: RuntimeMessage, sender, sendResponse: (r: SelectionResult | TabStatus | null) => void) => {
-  switch (msg?.type) {
-    case "toggle-tab":
-      void toggleTab(msg.tabId).then((status) => sendResponse(status ?? null));
-      return true;
-    case "open-options":
-      void chrome.runtime.openOptionsPage();
-      return false;
-    case "page-state":
-      if (sender.tab?.id !== undefined) void setBadge(sender.tab.id, msg.active);
-      return false;
-    case "translate-selection": {
-      const tabId = sender.tab?.id ?? -1;
-      translateSegment(tabId, { id: `sel-${++selectionSeq}`, text: msg.text }, SELECTION_PRIORITY, undefined, msg.target)
-        .then((r) => sendResponse({ ok: true, text: r.text }))
-        .catch((err: unknown) => {
-          sendResponse({ ok: false, message: describe(err).message });
-        });
-      return true;
+/** 串行执行 siteRules / siteHabits 的读改写，避免多标签页或弹窗同时写入互相覆盖 */
+let siteStateQueue: Promise<unknown> = Promise.resolve();
+
+function updateSiteState(action: SiteStateAction): Promise<SiteStateResult> {
+  const run = siteStateQueue.catch(() => {}).then(async (): Promise<SiteStateResult> => {
+    const settings = await loadSettings();
+    const siteRules = { ...settings.siteRules };
+    const siteHabits = { ...settings.siteHabits };
+    switch (action.kind) {
+      case "set-rule":
+        if (action.rule === null) delete siteRules[action.host];
+        else siteRules[action.host] = action.rule;
+        delete siteHabits[action.host];
+        await saveSettings({ siteRules, siteHabits });
+        return {};
+      case "habit-asked": {
+        const habit = siteHabits[action.host] ?? {};
+        siteHabits[action.host] = { ...habit, asked: (habit.asked ?? 0) + 1 };
+        await saveSettings({ siteHabits });
+        return {};
+      }
+      case "habit-on": {
+        if (!settings.autoTranslate || siteRules[action.host] !== undefined) return {};
+        const habit = siteHabits[action.host] ?? {};
+        const on = (habit.on ?? 0) + 1;
+        if (on < action.learnTimes) {
+          siteHabits[action.host] = { ...habit, on, asked: 0 };
+          await saveSettings({ siteHabits });
+          return { counted: true };
+        }
+        siteRules[action.host] = "always";
+        delete siteHabits[action.host];
+        await saveSettings({ siteRules, siteHabits });
+        return { counted: true, learned: "always" };
+      }
+      case "habit-off": {
+        if (!settings.autoTranslate || siteRules[action.host] !== undefined) return {};
+        const habit = siteHabits[action.host] ?? {};
+        const off = (habit.off ?? 0) + 1;
+        if (off < action.learnTimes) {
+          siteHabits[action.host] = { ...habit, off };
+          await saveSettings({ siteHabits });
+          return { counted: true };
+        }
+        siteRules[action.host] = "never";
+        delete siteHabits[action.host];
+        await saveSettings({ siteRules, siteHabits });
+        return { counted: true, learned: "never" };
+      }
     }
-    default:
-      return false;
-  }
-});
+  });
+  siteStateQueue = run;
+  return run;
+}
+
+chrome.runtime.onMessage.addListener(
+  (msg: RuntimeMessage, sender, sendResponse: (r: SelectionResult | TabStatus | SiteStateResult | null) => void) => {
+    switch (msg?.type) {
+      case "toggle-tab":
+        void toggleTab(msg.tabId).then((status) => sendResponse(status ?? null));
+        return true;
+      case "open-options":
+        void chrome.runtime.openOptionsPage();
+        return false;
+      case "page-state":
+        if (sender.tab?.id !== undefined) void setBadge(sender.tab.id, msg.active);
+        return false;
+      case "site-state":
+        void updateSiteState(msg.action)
+          .then((res) => sendResponse(res))
+          .catch(() => sendResponse({}));
+        return true;
+      case "translate-selection": {
+        const selId = `sel-${++selectionSeq}`;
+        translateSegment(`sel:${selId}`, { id: selId, text: msg.text }, SELECTION_PRIORITY, undefined, msg.target)
+          .then((r) => sendResponse({ ok: true, text: r.text }))
+          .catch((err: unknown) => {
+            sendResponse({ ok: false, message: describe(err).message });
+          });
+        return true;
+      }
+      default:
+        return false;
+    }
+  },
+);
 
 async function setBadge(tabId: number, active: boolean): Promise<void> {
   await chrome.action.setBadgeText({ tabId, text: active ? "译" : "" }).catch(() => {});

@@ -51,6 +51,7 @@ impl Connection {
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
             .resolve("localhost", SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .build()
             .map_err(|_| Error::service("无法初始化本机 HTTP 客户端"))?;
@@ -69,7 +70,7 @@ impl Connection {
             );
         }
         Error::service(format!(
-            "连不上本机翻译服务 aitd（{}）：在项目目录运行 npm run aitd，或用 scripts/aitd-service.sh install 设为开机自启",
+            "连不上本机翻译服务 aitd（{}）：请先打开 AI Translate 桌面应用；从源码开发可运行 npm run aitd",
             self.endpoint
         ))
     }
@@ -168,15 +169,35 @@ impl Connection {
         options: &Options,
         progress: bool,
     ) -> Result<Results, Error> {
+        const MAX_BATCH_SEGMENTS: usize = 200;
+        const MAX_BATCH_BYTES: usize = 512 * 1024;
+        const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
         let terms = options.terms()?;
+        let base_overhead = serde_json::to_vec(&terms).map(|v| v.len()).unwrap_or(0) + 256;
         let mut output = Results::default();
-        for batch in segments.chunks(200) {
+        let mut printed_progress = false;
+        let mut offset = 0;
+        while offset < segments.len() {
+            let mut end = offset;
+            let mut bytes = base_overhead;
+            while end < segments.len() && end - offset < MAX_BATCH_SEGMENTS {
+                let seg_bytes = serde_json::to_vec(&segments[end])
+                    .map(|v| v.len() + 2)
+                    .unwrap_or(1024);
+                if end > offset && bytes + seg_bytes > MAX_BATCH_BYTES {
+                    break;
+                }
+                bytes += seg_bytes;
+                end += 1;
+            }
+            let batch = &segments[offset..end];
+            offset = end;
             let body = json!({"model":DEFAULT_MODEL_ID,"source":options.from,"target":options.to,"glossary":terms,"segments":batch,"lane":"batch","priority":0});
             let response = self
                 .client
                 .post(format!("{}/api/translate", self.endpoint))
                 .bearer_auth(&self.key)
-                .timeout(Duration::from_secs(600))
                 .json(&body)
                 .send()
                 .await
@@ -184,7 +205,22 @@ impl Connection {
             let mut response = self.check(response).await?;
             let mut data = Vec::new();
             loop {
-                let chunk = response.chunk().await.map_err(|err| self.transport(err))?;
+                let chunk = tokio::time::timeout(STREAM_IDLE_TIMEOUT, response.chunk())
+                    .await
+                    .map_err(|_| {
+                        if printed_progress {
+                            eprintln!();
+                        }
+                        Error::service(
+                            "等本机翻译服务太久了：看看 aitd 和模型是不是卡住了（ait status）",
+                        )
+                    })?
+                    .map_err(|err| {
+                        if printed_progress {
+                            eprintln!();
+                        }
+                        self.transport(err)
+                    })?;
                 if let Some(bytes) = &chunk {
                     data.extend_from_slice(bytes);
                 } else {
@@ -218,6 +254,7 @@ impl Connection {
                     }
                     if progress && std::io::stderr().is_terminal() {
                         let done = output.translated.len() + output.errors.len();
+                        printed_progress = done < segments.len();
                         eprint!(
                             "\r已完成 {done} / {}{}",
                             segments.len(),
@@ -230,6 +267,9 @@ impl Connection {
                     break;
                 }
             }
+        }
+        if printed_progress {
+            eprintln!();
         }
         Ok(output)
     }

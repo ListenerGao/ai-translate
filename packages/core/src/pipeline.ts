@@ -59,17 +59,23 @@ export class Pipeline {
     if (hit !== undefined) return { text: hit, cached: true };
     signal?.throwIfAborted();
 
+    // 同一内容已在模型中运行（非排队中）时直接复用结果，避免占满并发槽且不影响高优任务插队
+    const running = this.#inflight.get(key);
+    if (running !== undefined) {
+      return { text: await running, cached: false };
+    }
+
     const text = await this.#deps.scheduler.enqueue({
       id: job.taskId,
       priority: job.priority,
       ...(job.lane === undefined ? {} : { lane: job.lane }),
-      run: (signal) =>
+      run: (runSignal) =>
         this.#once(key, async () => {
           // 排队期间同样的内容可能已经翻好（如划词翻了同一段），开始前再查一次缓存
           const ready = await this.#deps.cache.get(key);
           if (ready !== undefined) return ready;
           const request = { segments: [job.segment], source: job.source, target: job.target, model: job.model, glossary };
-          for await (const result of translator.translate(request, signal)) {
+          for await (const result of translator.translate(request, runSignal)) {
             await this.#deps.cache.set(key, result.text);
             return result.text;
           }

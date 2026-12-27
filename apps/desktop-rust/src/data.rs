@@ -30,6 +30,11 @@ pub fn language_name(code: &str) -> &'static str {
         .map_or("简体中文", |v| v.1)
 }
 
+static FENCED_CODE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?ms)^```[^\n]*\n.*?^```[ \t]*$").unwrap());
+static INLINE_CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`[^`\n]+`").unwrap());
+static URL_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://[^\s)\]>]+").unwrap());
+
 /// 当目标语言为 `auto` 时根据原文自动决定目标语言：中文译为英语，英文及其他语种译为简体中文。
 pub fn resolve_target(source: &str, target: &str, text: &str) -> &'static str {
     if target != "auto" {
@@ -44,12 +49,22 @@ pub fn resolve_target(source: &str, target: &str, text: &str) -> &'static str {
     if source != "auto" {
         return "zh";
     }
+    let cleaned = FENCED_CODE.replace_all(text, " ");
+    let cleaned = INLINE_CODE.replace_all(&cleaned, " ");
+    let cleaned = URL_PATTERN.replace_all(&cleaned, " ");
     let mut kana_or_hangul = 0usize;
     let mut cjk = 0usize;
     let mut latin = 0usize;
-    for ch in text.chars() {
+    for ch in cleaned.chars() {
         let cp = ch as u32;
-        if matches!(cp, 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xAC00..=0xD7AF | 0x1100..=0x11FF) {
+        if matches!(
+            cp,
+            0x3041..=0x3096
+                | 0x30A1..=0x30FA
+                | 0x31F0..=0x31FF
+                | 0xAC00..=0xD7AF
+                | 0x1100..=0x11FF
+        ) {
             kana_or_hangul += 1;
         } else if matches!(cp, 0x4E00..=0x9FFF | 0x3400..=0x4DBF) {
             cjk += 1;
@@ -57,10 +72,10 @@ pub fn resolve_target(source: &str, target: &str, text: &str) -> &'static str {
             latin += 1;
         }
     }
-    if kana_or_hangul > 0 {
+    if kana_or_hangul > 0 && (cjk == 0 || (kana_or_hangul >= 2 && kana_or_hangul * 5 >= cjk)) {
         return "zh";
     }
-    if cjk > 0 && (latin == 0 || cjk * 3 >= latin) {
+    if cjk > 0 && (latin == 0 || cjk * 5 >= latin) {
         "en"
     } else {
         "zh"
@@ -166,6 +181,10 @@ impl Translation {
 
     pub fn done(&self) -> usize {
         self.result.iter().filter(|s| s.is_some()).count()
+    }
+
+    pub fn clear_memo(&mut self) {
+        self.memo.clear();
     }
 }
 
@@ -308,6 +327,32 @@ mod tests {
         assert_eq!(resolve_target("auto", "auto", "用 Rust 写桌面应用"), "en");
         assert_eq!(
             resolve_target("auto", "auto", "用 Claude Code 写文章"),
+            "en"
+        );
+        assert_eq!(
+            resolve_target(
+                "auto",
+                "auto",
+                "在 macOS 上使用 Claude Code 和 Antigravity 调试 Rust 代码"
+            ),
+            "en"
+        );
+        // 中文里夹带中点・、长音ー或单个「の」仍应判为中文 -> 英语
+        assert_eq!(
+            resolve_target("auto", "auto", "本地模型・零联网，支持一键切换"),
+            "en"
+        );
+        assert_eq!(
+            resolve_target("auto", "auto", "今日份の本地翻译体验记录"),
+            "en"
+        );
+        // Markdown 含代码块与链接的中文文档仍应判为中文 -> 英语
+        assert_eq!(
+            resolve_target(
+                "auto",
+                "auto",
+                "# 标题\n\n查看 https://github.com/ListenerGao/ai-translate 说明。\n\n```rust\nfn main() { println!(\"hello world\"); }\n```"
+            ),
             "en"
         );
         assert_eq!(

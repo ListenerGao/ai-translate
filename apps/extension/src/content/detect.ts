@@ -58,6 +58,20 @@ function linkShare(block: FoundBlock): number {
 }
 
 export async function detectPage(target: string): Promise<PageDetection> {
+  if (document.body === null) {
+    return {
+      language: "",
+      targetShare: 0,
+      english: false,
+      ogArticle: false,
+      longBlocks: 0,
+      longChars: 0,
+      maxBlockChars: 0,
+      concentration: 0,
+      linkDensity: 0,
+      article: false,
+    };
+  }
   const finder = new BlockFinder();
   const blocks = finder.find(document.body, target);
   const otherChars = blocks.reduce((n, b) => n + b.text.length, 0);

@@ -19,6 +19,8 @@ import { parseArgs } from "node:util";
 import { CliError, EXIT, connect, serviceError, translateAll, type Connection } from "./client.ts";
 import { detectFormat, outputTarget, readSource, writeOutput } from "./files.ts";
 
+declare const AIT_BUILD_VERSION: string | undefined;
+
 const HELP = `ait：用本机模型翻译，内容不出本机
 
 用法：
@@ -186,8 +188,12 @@ async function main(argv: string[]): Promise<number> {
     return EXIT.ok;
   }
   if (version) {
-    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
-    process.stdout.write(`ait ${pkg.version}\n`);
+    const buildVer = (globalThis as { AIT_BUILD_VERSION?: string }).AIT_BUILD_VERSION;
+    const ver =
+      typeof AIT_BUILD_VERSION === "string"
+        ? AIT_BUILD_VERSION
+        : (buildVer ?? (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version);
+    process.stdout.write(`ait ${ver}\n`);
     return EXIT.ok;
   }
   // Ctrl+C：断开连接，aitd 撤销还没开始的段落；已经翻好的留在缓存里，重跑时直接命中

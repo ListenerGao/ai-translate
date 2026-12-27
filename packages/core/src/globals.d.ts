@@ -35,7 +35,13 @@ declare global {
   interface Response {
     readonly ok: boolean;
     readonly status: number;
-    readonly body: { getReader(): { read(): Promise<{ value?: Uint8Array; done: boolean }> } } | null;
+    readonly body: {
+      getReader(): {
+        read(): Promise<{ value?: Uint8Array; done: boolean }>;
+        cancel?(): Promise<void>;
+        releaseLock?(): void;
+      };
+    } | null;
     json(): Promise<unknown>;
     text(): Promise<string>;
   }

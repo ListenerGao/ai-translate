@@ -1,5 +1,7 @@
 use crate::client::Event;
-use reqwest::{Client, Url, header};
+use objc2::rc::Retained;
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
+use reqwest::{Client, Proxy, Url, header};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,10 +14,163 @@ use std::{
 use tokio::sync::mpsc::UnboundedSender;
 
 const REPO: &str = "IndexTeam/Index-Translate-2B-GGUF";
+const DISK_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
+
+#[link(name = "CFNetwork", kind = "framework")]
+unsafe extern "C" {
+    fn CFNetworkCopySystemProxySettings() -> *mut NSDictionary;
+}
+
+#[derive(Debug, Clone, Default)]
+struct SystemProxy {
+    https_proxy: Option<String>,
+    http_proxy: Option<String>,
+    exceptions: Vec<String>,
+}
+
+fn read_system_proxy() -> Option<SystemProxy> {
+    let raw = unsafe { CFNetworkCopySystemProxySettings() };
+    let dict = unsafe { Retained::from_raw(raw) }?;
+    let get_bool = |key: &str| -> bool {
+        dict.objectForKey(&NSString::from_str(key))
+            .and_then(|v| v.downcast::<NSNumber>().ok())
+            .is_some_and(|n| n.integerValue() != 0)
+    };
+    let get_str = |key: &str| -> Option<String> {
+        dict.objectForKey(&NSString::from_str(key))
+            .and_then(|v| v.downcast::<NSString>().ok())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty())
+    };
+    let get_port = |key: &str| -> Option<u16> {
+        dict.objectForKey(&NSString::from_str(key))
+            .and_then(|v| v.downcast::<NSNumber>().ok())
+            .and_then(|n| u16::try_from(n.integerValue()).ok())
+            .filter(|p| *p != 0)
+    };
+    let https_proxy = if get_bool("HTTPSEnable") {
+        get_str("HTTPSProxy").map(|host| match get_port("HTTPSPort") {
+            Some(port) => format!("http://{host}:{port}"),
+            None => format!("http://{host}"),
+        })
+    } else {
+        None
+    };
+    let http_proxy = if get_bool("HTTPEnable") {
+        get_str("HTTPProxy").map(|host| match get_port("HTTPPort") {
+            Some(port) => format!("http://{host}:{port}"),
+            None => format!("http://{host}"),
+        })
+    } else {
+        None
+    };
+    let mut exceptions = Vec::new();
+    if let Some(arr) = dict
+        .objectForKey(&NSString::from_str("ExceptionsList"))
+        .and_then(|v| v.downcast::<NSArray>().ok())
+    {
+        for idx in 0..arr.count() {
+            let item = arr.objectAtIndex(idx);
+            if let Ok(s) = item.downcast::<NSString>() {
+                exceptions.push(s.to_string());
+            }
+        }
+    }
+    Some(SystemProxy {
+        https_proxy,
+        http_proxy,
+        exceptions,
+    })
+}
+
+fn host_matches_exception(host: &str, pattern: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    let pat = pattern.trim().to_ascii_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+    if pat == "*" || host == pat {
+        return true;
+    }
+    if let Some(suffix) = pat.strip_prefix("*.") {
+        return host == suffix || host.ends_with(&format!(".{suffix}"));
+    }
+    if let Some(suffix) = pat.strip_prefix('.') {
+        return host == suffix || host.ends_with(&format!(".{suffix}"));
+    }
+    false
+}
+
+fn env_proxy_for(scheme: &str) -> Option<String> {
+    let keys: &[&str] = if scheme == "https" {
+        &[
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    for key in keys {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_proxy(target: &Url, env_proxy: Option<&str>, sys: Option<&SystemProxy>) -> Option<Url> {
+    let host = target.host_str()?;
+    if matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") {
+        return None;
+    }
+    if let Some(raw) = env_proxy {
+        return Url::parse(raw)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"));
+    }
+    let sys = sys?;
+    if sys
+        .exceptions
+        .iter()
+        .any(|pat| host_matches_exception(host, pat))
+    {
+        return None;
+    }
+    let raw = if target.scheme() == "https" {
+        sys.https_proxy.as_deref().or(sys.http_proxy.as_deref())
+    } else {
+        sys.http_proxy.as_deref()
+    }?;
+    Url::parse(raw).ok()
+}
+
+fn free_disk_bytes(path: &Path) -> Option<u64> {
+    let cstr = std::ffi::CString::new(path.to_string_lossy().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(cstr.as_ptr(), &mut stat) } == 0 {
+        Some(stat.f_bavail as u64 * stat.f_frsize as u64)
+    } else {
+        None
+    }
+}
 
 fn client() -> Result<Client, String> {
+    let sys = read_system_proxy();
+    let proxy = Proxy::custom(move |target| {
+        let env_val = env_proxy_for(target.scheme());
+        resolve_proxy(target, env_val.as_deref(), sys.as_ref())
+    });
     Client::builder()
-        .timeout(Duration::from_secs(3600))
+        .proxy(proxy)
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.url().scheme() != "https" || attempt.previous().len() > 10 {
                 attempt.stop()
@@ -25,6 +180,10 @@ fn client() -> Result<Client, String> {
         }))
         .build()
         .map_err(|_| "无法初始化下载器".into())
+}
+
+pub fn validate_mirror(endpoint: &str) -> Result<String, String> {
+    url(endpoint)
 }
 
 fn url(endpoint: &str) -> Result<String, String> {
@@ -169,9 +328,21 @@ async fn transfer(
     }
     let mut written = file.metadata().map_err(|_| "无法读取下载进度")?.len();
     if written > size {
-        return Err("下载文件大小错误".into());
+        file.set_len(0).map_err(|_| "下载文件无法重置")?;
+        written = 0;
     }
     if written < size {
+        let remaining = size - written;
+        let required = if size > DISK_MARGIN_BYTES {
+            remaining.saturating_add(DISK_MARGIN_BYTES)
+        } else {
+            remaining
+        };
+        if let Some(free) = free_disk_bytes(&dir)
+            && free < required
+        {
+            return Err("磁盘空间不足，请先清理空间后再下载".into());
+        }
         let request = if written > 0 {
             request.header(header::RANGE, format!("bytes={written}-"))
         } else {
@@ -231,6 +402,32 @@ mod tests {
         assert!(url("http://example.org").is_err());
         assert!(url("https://example.org/x?query").is_err());
         assert_eq!(url("https://example.org/").unwrap(), "https://example.org");
+    }
+
+    #[test]
+    fn system_proxy_and_exceptions() {
+        let sys = SystemProxy {
+            https_proxy: Some("http://127.0.0.1:7890".into()),
+            http_proxy: Some("http://127.0.0.1:7891".into()),
+            exceptions: vec!["*.local".into(), "mirror.internal".into()],
+        };
+        let hf = Url::parse("https://huggingface.co/file").unwrap();
+        assert_eq!(
+            resolve_proxy(&hf, None, Some(&sys)).unwrap().as_str(),
+            "http://127.0.0.1:7890/"
+        );
+        assert_eq!(
+            resolve_proxy(&hf, Some("http://127.0.0.1:8888"), Some(&sys))
+                .unwrap()
+                .as_str(),
+            "http://127.0.0.1:8888/"
+        );
+        let local = Url::parse("http://127.0.0.1:8790/health").unwrap();
+        assert!(resolve_proxy(&local, Some("http://127.0.0.1:8888"), Some(&sys)).is_none());
+        let excluded = Url::parse("https://nas.local/model").unwrap();
+        assert!(resolve_proxy(&excluded, None, Some(&sys)).is_none());
+        let excluded2 = Url::parse("https://mirror.internal/model").unwrap();
+        assert!(resolve_proxy(&excluded2, None, Some(&sys)).is_none());
     }
 
     #[tokio::test]

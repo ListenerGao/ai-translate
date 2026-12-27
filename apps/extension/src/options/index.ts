@@ -18,7 +18,10 @@ const selectionEnabled = $<HTMLInputElement>("selection-enabled");
 const testButton = $<HTMLButtonElement>("test");
 const status = $<HTMLSpanElement>("status");
 
-let current: Settings;
+const saveButton = form.querySelector<HTMLButtonElement>('button[type="submit"]');
+let current: Settings | null = null;
+if (saveButton !== null) saveButton.disabled = true;
+testButton.disabled = true;
 
 function describe(err: unknown): string {
   const e = err instanceof TranslateError ? err : new TranslateError("server", String(err));
@@ -30,10 +33,9 @@ function setStatus(text: string, kind: "ok" | "error" | "" = ""): void {
   status.dataset.kind = kind;
 }
 
-function readForm(): Settings {
+function readFormPatch(): Pick<Settings, "endpoint" | "apiKey" | "target" | "displayMode" | "autoTranslate" | "selectionEnabled"> {
   const mode = document.querySelector<HTMLInputElement>('input[name="display-mode"]:checked')?.value;
   return {
-    ...current,
     endpoint: endpoint.value.trim(),
     apiKey: apiKey.value.trim(),
     target: target.value,
@@ -59,6 +61,8 @@ async function init(): Promise<void> {
   autoTranslate.checked = current.autoTranslate;
   selectionEnabled.checked = current.selectionEnabled;
   checkEndpoint();
+  if (saveButton !== null) saveButton.disabled = false;
+  testButton.disabled = false;
   // 插件早期版本存在自己这里的术语表：连得上 aitd 时搬过去
   await migrateGlossary();
 }
@@ -73,24 +77,28 @@ toggleKey.addEventListener("click", () => {
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (current === null) return;
   if (!checkEndpoint()) {
     setStatus("服务地址不对，没有保存", "error");
     return;
   }
   const before = current;
-  current = readForm();
-  await saveSettings(current);
+  const patch = readFormPatch();
+  // 只保存表单的 6 个字段，避免覆盖期间由弹窗或网页端更新的 siteRules / siteHabits
+  await saveSettings(patch);
+  current = { ...before, ...patch };
   setStatus("已保存", "ok");
   // 刚填好服务地址或密钥：旧术语表这时才搬得过去
-  if (before.endpoint !== current.endpoint || before.apiKey !== current.apiKey) await migrateGlossary();
+  if (before.endpoint !== patch.endpoint || before.apiKey !== patch.apiKey) await migrateGlossary();
 });
 
 testButton.addEventListener("click", async () => {
+  if (current === null) return;
   if (!checkEndpoint()) {
     setStatus("服务地址不对", "error");
     return;
   }
-  const s = readForm();
+  const s = { ...current, ...readFormPatch() };
   setStatus("正在测试…");
   testButton.disabled = true;
   try {

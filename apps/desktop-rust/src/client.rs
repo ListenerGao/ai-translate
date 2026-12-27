@@ -43,6 +43,7 @@ impl Aitd {
             .redirect(reqwest::redirect::Policy::none())
             .resolve("localhost", SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .connect_timeout(Duration::from_secs(2))
+            .read_timeout(Duration::from_secs(120))
             .build()
             .map_err(|_| "无法初始化本机连接")?;
         Ok(Self {
@@ -86,13 +87,15 @@ impl Aitd {
         path: &str,
         body: Option<String>,
         media: &str,
-        timeout: u64,
+        timeout: Option<u64>,
     ) -> Result<Response, String> {
         let mut request = self
             .client
             .request(method, format!("{}{path}", self.address))
-            .timeout(Duration::from_secs(timeout))
             .bearer_auth(self.key()?);
+        if let Some(secs) = timeout {
+            request = request.timeout(Duration::from_secs(secs));
+        }
         if let Some(body) = body {
             request = request.header("Content-Type", media).body(body);
         }
@@ -132,7 +135,21 @@ impl Aitd {
             path,
             body.map(|v| v.to_string()),
             "application/json",
-            90,
+            Some(90),
+        )
+        .await?
+        .json()
+        .await
+        .map_err(|_| "服务响应格式不对".into())
+    }
+
+    pub async fn probe_status(&self) -> Result<Value, String> {
+        self.request(
+            reqwest::Method::GET,
+            "/api/status",
+            None,
+            "application/json",
+            Some(2),
         )
         .await?
         .json()
@@ -141,11 +158,17 @@ impl Aitd {
     }
 
     pub async fn glossary(&self) -> Result<String, String> {
-        self.request(reqwest::Method::GET, "/api/glossary", None, "text/plain", 5)
-            .await?
-            .text()
-            .await
-            .map_err(|_| "无法读取术语表".into())
+        self.request(
+            reqwest::Method::GET,
+            "/api/glossary",
+            None,
+            "text/plain",
+            Some(5),
+        )
+        .await?
+        .text()
+        .await
+        .map_err(|_| "无法读取术语表".into())
     }
 
     pub async fn save_glossary(&self, text: String) -> Result<(), String> {
@@ -154,7 +177,7 @@ impl Aitd {
             "/api/glossary",
             Some(text),
             "text/plain; charset=utf-8",
-            5,
+            Some(5),
         )
         .await?;
         Ok(())
@@ -214,7 +237,7 @@ impl Aitd {
                 path,
                 Some(body.to_string()),
                 "application/json",
-                600,
+                None,
             )
             .await?;
         let mut buffer = Vec::new();

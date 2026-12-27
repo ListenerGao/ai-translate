@@ -25,7 +25,8 @@ if (!url) {
 }
 
 const extension = fileURLToPath(new URL("../apps/extension/dist", import.meta.url));
-const apiKey = (await readFile(`${homedir()}/Library/Application Support/ai-translate/api-key`, "utf8")).trim();
+const aitHome = process.env.AIT_HOME ?? join(homedir(), "Library/Application Support/ai-translate");
+const apiKey = (await readFile(join(aitHome, "api-key"), "utf8")).trim();
 const proxy = process.env.https_proxy ?? process.env.HTTPS_PROXY;
 const aitdHome = mkdtempSync(join(tmpdir(), "ait-check-page-"));
 const aitd = await startAitd({

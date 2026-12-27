@@ -40,7 +40,8 @@ const endpoint = values.endpoint ?? "http://127.0.0.1:8791";
 const samples = JSON.parse(readFileSync(join(root, "tests/quality/samples.json"), "utf8")) as Sample[];
 const baselineFile = join(root, "tests/quality/baseline.json");
 const baseline = existsSync(baselineFile) ? (JSON.parse(readFileSync(baselineFile, "utf8")) as Baseline) : null;
-const apiKey = readFileSync(join(homedir(), "Library/Application Support/ai-translate/api-key"), "utf8").trim();
+const aitHome = process.env.AIT_HOME ?? join(homedir(), "Library/Application Support/ai-translate");
+const apiKey = readFileSync(join(aitHome, "api-key"), "utf8").trim();
 const RATING: Record<string, string> = { good: "准确通顺", minor: "小毛病", bad: "有错误" };
 
 // 量化版本从模型服务加载的文件名里取

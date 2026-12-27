@@ -39,7 +39,10 @@ export function listModels(modelsDir: string): LocalModel[] {
  * 免得只下了别的版本还报「模型文件不存在」（Goal 9 发布包新手引导下的是 Q4_K_M）；被 AIT_QUANT 固定时不回退
  */
 export function chooseQuant(envQuant: string | undefined, settingsFile: string, modelsDir?: string): { quant: string; pinned: boolean } {
-  if (envQuant !== undefined && envQuant !== "") return { quant: envQuant, pinned: true };
+  if (envQuant !== undefined && envQuant !== "") {
+    if (!QUANT.test(envQuant)) throw new Error(`AIT_QUANT 格式不对：${envQuant}`);
+    return { quant: envQuant, pinned: true };
+  }
   const saved = readSettings(settingsFile).quant;
   const quant = typeof saved === "string" && QUANT.test(saved) ? saved : DEFAULT_QUANT;
   if (modelsDir === undefined || existsSync(modelFile(modelsDir, quant))) return { quant, pinned: false };
@@ -81,8 +84,10 @@ export interface ModelCatalogOptions {
 
 export class ModelCatalog {
   readonly #o: ModelCatalogOptions;
-  /** 正在切换到的版本：切换期间不能删它 */
-  #target: string | null = null;
+  /** 切换期间受保护的版本（包含原版本与目标版本）：切换完成前均禁止删除 */
+  readonly #protected = new Set<string>();
+  /** 串行化并发切换请求，防止状态与 settings.json 写乱 */
+  #queue: Promise<void> = Promise.resolve();
 
   constructor(options: ModelCatalogOptions) {
     this.#o = options;
@@ -93,30 +98,39 @@ export class ModelCatalog {
   }
 
   /** 换成 quant：等正在翻的段落翻完再换，新模型就绪后返回；启动失败时已退回原来的版本，抛出原因 */
-  async use(quant: unknown): Promise<void> {
+  use(quant: unknown): Promise<void> {
     const name = checkName(quant);
+    const run = this.#queue.then(() => this.#useOne(name));
+    this.#queue = run.catch(() => undefined);
+    return run;
+  }
+
+  async #useOne(name: string): Promise<void> {
     const { model, modelsDir, pinned } = this.#o;
     if (pinned) throw new HttpError(409, "pinned", `量化版本由环境变量 AIT_QUANT 固定为 ${model.quant}，不能切换`);
     const file = modelFile(modelsDir, name);
     if (!existsSync(file)) throw new HttpError(404, "not-found", `本机没有 ${name} 的模型文件`);
     if (name === model.quant) return;
     const from = model.quant;
-    this.#target = name;
+    this.#protected.add(from);
+    this.#protected.add(name);
     try {
       await model.switchTo(name, file);
+      writeSettings(this.#o.settingsFile, { quant: name });
     } catch (err) {
+      if (err instanceof HttpError) throw err;
       const detail = err instanceof TranslateError ? err.detail : "模型服务启动失败";
       throw new HttpError(500, "switch-failed", `换成 ${name} 失败，已退回 ${from}：${detail}`);
     } finally {
-      this.#target = null;
+      this.#protected.delete(from);
+      this.#protected.delete(name);
     }
-    writeSettings(this.#o.settingsFile, { quant: name });
   }
 
-  /** 删掉一个版本的文件；正在用、正在切换到的不能删 */
+  /** 删掉一个版本的文件；正在用、正在切换（含回滚保护）的不能删 */
   remove(quant: unknown): void {
     const name = checkName(quant);
-    if (name === this.#o.model.quant || name === this.#target) throw new HttpError(409, "in-use", `${name} 正在使用，不能删除`);
+    if (name === this.#o.model.quant || this.#protected.has(name)) throw new HttpError(409, "in-use", `${name} 正在使用，不能删除`);
     const file = modelFile(this.#o.modelsDir, name);
     if (!existsSync(file)) throw new HttpError(404, "not-found", `本机没有 ${name} 的模型文件`);
     rmSync(file);

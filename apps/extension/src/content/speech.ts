@@ -62,16 +62,18 @@ function loadVoices(): Promise<SpeechSynthesisVoice[]> {
 
 export class Speaker {
   #current: SpeechSynthesisUtterance | null = null;
+  #token = 0;
 
   get speaking(): boolean {
     return this.#current !== null;
   }
 
-  /** 朗读文字。返回用的语音名；没有合适的本机语音时不读，返回 null */
+  /** 朗读文字。返回用的语音名；没有合适的本机语音或中途被停止时不读，返回 null */
   async speak(text: string, lang: string, onEnd: () => void): Promise<string | null> {
     this.stop();
+    const token = ++this.#token;
     const voice = pickVoice(await loadVoices(), lang);
-    if (voice === null) return null;
+    if (token !== this.#token || voice === null) return null;
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.voice = voice;
     utterance.lang = voice.lang;
@@ -88,6 +90,7 @@ export class Speaker {
   }
 
   stop(): void {
+    this.#token++;
     if (this.#current === null) return;
     this.#current = null;
     speechSynthesis.cancel();

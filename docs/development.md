@@ -17,9 +17,7 @@ Chrome 插件 ───┐
 
 ## 发布包里的 App
 
-App 里带了 Node 22 运行时、打成单文件的 `aitd` 和 `ait`、llama.cpp 的 `llama-server`：打开 App 时，8790~8799 上已经有 `aitd` 就直接用，没有就启动 App 里的，退出 App 时一起停。8790 被别的程序占着时依次试 8791、8792……，上次用的端口优先（插件里填的地址不用跟着变），用上的端口记在 App 的设置里，App 装的命令行 `ait` 也连它；所以插件要 App 开着才能翻译，App 关着时插件提示打开它。只支持 Apple Silicon、macOS 14 以上。
-
-发布包用 `scripts/package-release.sh` 打，见下面「开发」。
+正式发布包为 Rust 原生版（`scripts/package-release-rust.sh`，约 17 MB，不含 Node.js），App 里带了原生 arm64 的 `AITranslate`、`aitd`、`ait` 和 llama.cpp 的 `llama-server`；旧版 Node 打包脚本保留为 `scripts/package-release.sh`（产出 `-legacy-macos-arm64.zip`）。打开 App 时，8790~8799 上已经有 `aitd` 就直接用，没有就启动 App 里的，退出 App 时一起停。8790 被别的程序占着时依次试 8791、8792……，上次用的端口优先（插件里填的地址不用跟着变），用上的端口记在 App 的设置里，App 装的命令行 `ait` 也连它；所以插件要 App 开着才能翻译，App 关着时插件提示打开它。只支持 Apple Silicon、macOS 14 以上。
 
 ## 从源码安装
 
@@ -37,7 +35,7 @@ App 里带了 Node 22 运行时、打成单文件的 `aitd` 和 `ait`、llama.cp
 5. 构建插件和命令行：`npm run build`
 6. 加载插件：Chrome 打开 `chrome://extensions`，打开右上角「开发者模式」，点「加载已解压的扩展程序」，选 `apps/extension/dist/`
 7. 填密钥：运行 `pbcopy < ~/Library/Application\ Support/ai-translate/api-key` 复制密钥；在插件详情里打开「扩展程序选项」，粘贴到「密钥」，点「保存」，再点「测试连接」
-8. 安装命令行（可选）：`scripts/install-cli.sh install`，装到 `~/.local/bin/ait`（固定用 Node 22，不受终端默认 Node 版本影响）。新开终端运行 `ait status`，显示「aitd 0.2.4 正常」就装好了
+8. 安装命令行（可选）：`scripts/install-cli.sh install`，装到 `~/.local/bin/ait`（固定用 Node 22，不受终端默认 Node 版本影响）。新开终端运行 `ait status`，显示「aitd 0.2.6 正常」就装好了
 9. 安装桌面应用（可选）：`scripts/install-desktop.sh install`，编译后装到 `~/Applications/AI Translate.app` 并启动，Dock 和菜单栏出现蓝底白色「中→A」图标。第一次安装会生成一张只给这个 App 签名的本机证书，放在单独的钥匙串文件 `~/Library/Application Support/ai-translate/signing/` 里，登录钥匙串不动；身份固定，以后更新 App 不用重新授权。第一次打开时默认登记「登录时自动打开」，可在 App 设置里关。要用 `⌥D` 划词，第一次按时按提示在「系统设置 → 隐私与安全性 → 辅助功能」里打开 AI Translate（要读别的 App 里选中的文字），打开后不用重启
 
 卸载：`scripts/aitd-service.sh uninstall` 停掉开机自启；`scripts/install-cli.sh uninstall` 删掉 `ait`；卸载桌面应用前先在它的设置里关掉「登录时自动打开」，再运行 `scripts/install-desktop.sh uninstall`；在 `chrome://extensions` 移除插件。
@@ -149,7 +147,7 @@ ait status                                           # 看 aitd、模型、队�
 
 开机自启的管理：
 
-- `scripts/aitd-service.sh status`：看是否在运行；`install` 安装或更新配置；`uninstall` 卸载
+- `scripts/aitd-service.sh status`：看是否在运行；`install` 安装或更新配置（默认优先使用已构建的 Rust `aitd`，加 `--node` 可切回 Node 22）；`uninstall` 卸载
 - 重启（改了 `aitd` 的代码、想重新加载模型时）：`launchctl kickstart -k gui/$(id -u)/com.listenergao.ai-translate.aitd`
 - 升级 Node 后重新运行 `scripts/aitd-service.sh install`（配置里写的是 Node 22 的绝对路径）
 - 想改回「用到时启动、空闲 30 分钟停」：`AIT_PRELOAD_SECONDS=-1 AIT_IDLE_MINUTES=30 scripts/aitd-service.sh install`
@@ -199,7 +197,7 @@ ait status                                           # 看 aitd、模型、队�
 
 在仓库根目录使用 Node 22 和 Rust 1.88 以上。现有 Swift 桌面端和默认 `npm run aitd`、`npm run ait` 仍走原来的 Node 服务。Rust 版用独立命令启动，兼容原有 API 1 和缓存格式。
 
-- `npm run build` 编译纯 TypeScript 插件（约 168 KB，不依赖 Wasm）和旧版命令行。
+- `npm run build` 编译纯 TypeScript 插件（约 172 KB，不依赖 Wasm）和旧版命令行。
 - `npm run test:rust` 运行 Rust 工作区测试及命令行黑盒测试。先执行 `npm run e2e:install` 安装本地 Chromium，再用 `npm run e2e:rust` 联调纯 TypeScript 插件、Rust 服务和模拟模型。
 - `npm run aitd:rust` 前台启动 Rust 服务，`npm run ait:rust -- status` 查看状态。开发时使用独立的 `AIT_HOME`、`AIT_PORT`、`AIT_LLAMA_PORT` 和 `AIT_URL`，服务与客户端使用同一测试目录。模型在该目录的 `models/` 下，`AIT_LLAMA_SERVER` 指向已有的本机模型服务程序。
 
@@ -207,7 +205,7 @@ ait status                                           # 看 aitd、模型、队�
 
 - `npm run desktop:rust:test` 运行桌面单测和隔离联调。需要 macOS、Node 22、Python 3 和可用的 AppKit 会话。测试在 `.tmp/desktop-rust/` 创建临时数据目录，使用模拟模型，检查端口回退、翻译、文件、术语表、模型切换及退出清理。
 - `npm run desktop:rust:build` 在 `apps/desktop-rust/build/dev.*/` 创建独立的 `AI Translate.app`，打印完整路径。包内含原生 `aitd` 和 `ait`。若本机有 Goal 9 的 llama.cpp b11669 压缩包，校验 SHA-256 后一并打入，否则用 `AIT_LLAMA_SERVER` 指定本地可执行文件。开发包使用临时签名。
-- `npm run release:rust`（或 `scripts/package-release-rust.sh [--no-zip]`）构建 Rust 原生 Apple Silicon 发布包 `release/AI-Translate-<版本>-rust-macos-arm64.zip`（约 19 MiB，不含 Node.js 和旧服务脚本）。脚本将原生 arm64 的 `AITranslate`、`aitd`、`ait` 和固定版本 `llama-server b11669` 组装进 App，校验证明无非系统动态库依赖后用本机自签名证书 `AI Translate Local Signing` 由内到外签名，并附纯 TypeScript「Chrome 插件」（168 KB）、使用说明、`THIRD_PARTY_NOTICES.md`、`rust-crates-NOTICES.txt` 与 `release-manifest.json`。不覆盖旧版发布包，便于并存演练升级与回退。
+- `npm run release:rust`（或 `scripts/package-release-rust.sh [--no-zip]`）构建 Rust 原生 Apple Silicon 正式发布包 `release/AI-Translate-<版本>-macos-arm64.zip`（约 17 MB，不含 Node.js 和旧服务脚本）。脚本分两步构建 release 二进制（避免 `rustls` 特性统一编入仅连本机的 `aitd` / `ait`），将原生 arm64 的 `AITranslate`、`aitd`、`ait` 和固定版本 `llama-server b11669` 组装进 App，校验所有二进制与动态库无非系统库依赖后用本机自签名证书 `AI Translate Local Signing` 由内到外签名，并附纯 TypeScript「Chrome 插件」（172 KB）、使用说明、`THIRD_PARTY_NOTICES.md`、`rust-crates-NOTICES.txt`（仅含 Apple Silicon 目标平台依赖）与 `release-manifest.json`。
 - 通过 `Contents/MacOS/AITranslate --snapshot <新文件.png>` 离屏预览。可加 `--dark`、`--selection`、`--error`、`--translate-text <文件>`、`--card`、`--file`、`--guide`、`--about` 或 `--settings general|shortcuts|glossary|service|models`。快照使用示例译文。
 - 在单独的 `AIT_HOME` 中放置模型副本，设置独立的 `AIT_URL` 和 `AIT_LLAMA_PORT`，运行 `Contents/MacOS/AITranslate --check-service`。此命令用固定样例检查翻译，退出时停止自己启动的服务。直接启动桌面程序时，未指定测试目录则使用正式应用的偏好和服务。
 
@@ -225,7 +223,7 @@ ait status                                           # 看 aitd、模型、队�
 - `npm run check-page -- <网址> [--scroll] [--shot 截图.png]`：用真实模型翻译一个真实网页，输出出译文的耗时；`--scroll` 从头滚到尾列出漏翻的文字。脚本自己起一个临时 `aitd`，不碰你的缓存
 - `npm run desktop:test`：桌面应用的单测（Swift Testing，`apps/desktop` 里不依赖界面的 `AITranslateKit`）
 - `npm run desktop:build`：编译桌面应用、组装并签名到 `apps/desktop/build/AI Translate.app`（不安装）。核对界面时可以带调试参数启动它，把窗口存成图片：`open -n "apps/desktop/build/AI Translate.app" --args --translate-text 文本文件 --snapshot 截图.png`，另有 `--translate-file 文件 [--bilingual] [--auto-start]`、`--scroll source|result 比例`（截图前先滚动翻译窗口）、`--settings [general|shortcuts|glossary|service|models|about] [--full]`（`--full` 截设置右边的整页）、`--about`、`--card 文本文件 [--languages]`（在屏幕中间弹出划词卡片，可打开语言列表）、`--dark`；环境变量 `AIT_URL` 可改连别的 `aitd` 地址（只能是本机）。`--download-model 版本 目录 [--stop-after-mb N]` 用 App 的下载器把一个版本下到指定目录（不动 `models/`），下到 N MB 时取消，用来实测下载和断点续传；`--probe 记录文件` 是取词实测：每按一次 `⌥D`，两种取词方法各试一次，只记 App、成没成功、字数、耗时和错误码，不记文字内容；要先退出装好的 App，快捷键才归它
-- `scripts/package-release.sh`：打发布包 `release/AI-Translate-<版本>-macos-arm64.zip`（`release/` 不进仓库）：构建插件、命令行、`aitd` 单文件（`apps/server/build.mjs`）和桌面应用，把构建机 nvm 里的 Node 22、llama.cpp 官方 macOS arm64 发布包（固定版本 `b11669`，下载时校验 sha256，缓存在 `release/cache/`）放进 App，用本机自签名证书由内到外签名，再和「Chrome 插件」文件夹、使用说明、许可证、第三方声明、带每个文件 sha256 的清单一起打成 zip（约 47 MB）；带 `--no-zip` 只组装到 `release/AI-Translate-<版本>-macos-arm64/`、不打 zip，本地先试。版本号、构建号改 `apps/desktop/Info.plist`。发布包里的 App 也认 `AIT_HOME`、`AIT_URL`、`AIT_LLAMA_PORT`，可以用全新数据目录和别的端口实测，不碰正在用的那套（设了 `AIT_URL` 时从它的端口往后试，也不记用上的端口）
+- `scripts/package-release.sh`：打旧版 Node+Swift 发布包 `release/AI-Translate-<版本>-legacy-macos-arm64.zip`（`release/` 不进仓库）：构建插件、命令行、`aitd` 单文件（`apps/server/build.mjs`）和桌面应用，把构建机 nvm 里的 Node 22、llama.cpp 官方 macOS arm64 发布包（固定版本 `b11669`，下载时校验 sha256，缓存在 `release/cache/`）放进 App，用本机自签名证书由内到外签名，再和「Chrome 插件」文件夹、使用说明、许可证、第三方声明、带每个文件 sha256 的清单一起打成 zip（约 47 MB）；带 `--no-zip` 只组装到 `release/AI-Translate-<版本>-legacy-macos-arm64/`、不打 zip，本地先试。版本号、构建号改 `apps/desktop/Info.plist`。发布包里的 App 也认 `AIT_HOME`、`AIT_URL`、`AIT_LLAMA_PORT`，可以用全新数据目录和别的端口实测，不碰正在用的那套（设了 `AIT_URL` 时从它的端口往后试，也不记用上的端口）
 - 图标：`PLAYWRIGHT_BROWSERS_PATH=0 node scripts/make-icons.mjs` 重新生成插件图标和桌面应用图标（白色「中→A」，底色 `#2852C8`）
 
 `qa` 和 `check-page` 直连模型服务、用 `api-key` 文件里的密钥，而 `aitd` 管的模型用一次性密钥，连不上，要另开一个模型服务：`AIT_PORT=8792 scripts/start-model.sh`，再 `npm run qa -- --endpoint http://127.0.0.1:8792` 或 `AIT_MODEL_URL=http://127.0.0.1:8792 npm run check-page -- <网址>`。

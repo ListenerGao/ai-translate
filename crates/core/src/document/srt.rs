@@ -162,13 +162,20 @@ fn cue(lines: &[&str], range: Range<usize>, number: usize) -> Option<Cue> {
             break;
         };
         wrappers.push(wrapper.clone());
-        nodes = nodes
-            .into_iter()
-            .flat_map(|node| match node {
-                Node::Tag { children, .. } => children,
-                _ => vec![node],
-            })
-            .collect();
+        let mut unwrapped: Vec<Node> = Vec::new();
+        for node in nodes.into_iter().flat_map(|node| match node {
+            Node::Tag { children, .. } => children,
+            _ => vec![node],
+        }) {
+            if let (Some(Node::Text { text: prev }), Node::Text { text }) =
+                (unwrapped.last_mut(), &node)
+            {
+                prev.push_str(text);
+            } else {
+                unwrapped.push(node);
+            }
+        }
+        nodes = unwrapped;
     }
     let mut syntax = Vec::new();
     renumber(&mut nodes, &old, &mut syntax);
@@ -231,12 +238,27 @@ fn rebuild(nodes: &[Node], syntax: &[Syntax]) -> String {
     for node in nodes {
         match node {
             Node::Text { text } => out.push_str(&SPACE.replace_all(text, " ")),
-            Node::Atom { id, .. } => out.push_str(&syntax[*id as usize - 1].open),
+            Node::Atom { id, .. } => {
+                if let Some(tag) = usize::try_from(*id)
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|idx| syntax.get(idx))
+                {
+                    out.push_str(&tag.open);
+                }
+            }
             Node::Tag { id, children } => {
-                let tag = &syntax[*id as usize - 1];
-                out.push_str(&tag.open);
-                out.push_str(&rebuild(children, syntax));
-                out.push_str(&tag.close);
+                if let Some(tag) = usize::try_from(*id)
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|idx| syntax.get(idx))
+                {
+                    out.push_str(&tag.open);
+                    out.push_str(&rebuild(children, syntax));
+                    out.push_str(&tag.close);
+                } else {
+                    out.push_str(&rebuild(children, syntax));
+                }
             }
         }
     }

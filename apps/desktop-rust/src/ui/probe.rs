@@ -10,7 +10,7 @@ pub fn check(controller: &Controller, app: Retained<NSApplication>) {
     ui.menu_status = Some(status);
     assert!(ui.defaults.is_none());
     assert!(std::env::var_os("AIT_HOME").is_some());
-    ui.start();
+    ui.start_blocking();
     let host = ui.host.as_ref().expect("隔离服务启动失败");
     let client = host.client.clone();
     assert!(host.managed());
@@ -20,7 +20,10 @@ pub fn check(controller: &Controller, app: Retained<NSApplication>) {
     let scratch = tempfile::tempdir_in(runtime::home()).unwrap();
     let cli = scratch.path().join("ait");
     host.install_cli(&cli).unwrap();
-    assert!(host.install_cli(&cli).is_err());
+    host.install_cli(&cli).unwrap();
+    let foreign = scratch.path().join("foreign-ait");
+    std::fs::write(&foreign, "#!/bin/sh\necho custom\n").unwrap();
+    assert!(host.install_cli(&foreign).is_err());
     let status = std::process::Command::new(cli)
         .arg("status")
         .env("AIT_URL", &client.address)

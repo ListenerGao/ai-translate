@@ -156,7 +156,6 @@ struct Runtime {
     quant: String,
     process: Option<Process>,
     failures: Vec<Instant>,
-    last_use: Instant,
 }
 
 pub struct Model {
@@ -167,6 +166,9 @@ pub struct Model {
     pinned: bool,
     idle: Duration,
     runtime: Mutex<Runtime>,
+    last_use: std::sync::Mutex<Instant>,
+    child_pid: std::sync::atomic::AtomicI32,
+    closing: std::sync::atomic::AtomicBool,
     // 模型切换等已开始的请求结束，后续请求等新模型就绪。
     access: RwLock<()>,
     state: std::sync::Mutex<Value>,
@@ -213,8 +215,10 @@ impl Model {
                 quant,
                 process: None,
                 failures: Vec::new(),
-                last_use: Instant::now(),
             }),
+            last_use: std::sync::Mutex::new(Instant::now()),
+            child_pid: std::sync::atomic::AtomicI32::new(0),
+            closing: std::sync::atomic::AtomicBool::new(false),
             access: RwLock::new(()),
             state: std::sync::Mutex::new(state),
         }))
@@ -342,11 +346,20 @@ impl Model {
             .into_iter()
             .find(|code| text.contains(code))
         });
-        storage::write(&pidfile, &child.id().unwrap().to_string())
-            .map_err(|_| failure("无法记录模型进程"))?;
+        let pid = child.id().unwrap_or(0) as i32;
+        self.child_pid
+            .store(pid, std::sync::atomic::Ordering::Release);
+        storage::write(&pidfile, &pid.to_string()).map_err(|_| failure("无法记录模型进程"))?;
         let url = format!("http://127.0.0.1:{}", self.port);
         let ready = timeout(Duration::from_secs(60), async {
             loop {
+                if self.closing.load(std::sync::atomic::Ordering::Acquire) {
+                    if pid > 1 {
+                        terminate(pid);
+                    }
+                    let _ = child.kill().await;
+                    return Err(failure("服务正在停止"));
+                }
                 if !matches!(child.try_wait(), Ok(None)) {
                     let detail = timeout(Duration::from_millis(200), diagnostic)
                         .await
@@ -384,11 +397,16 @@ impl Model {
     }
 
     async fn start(&self, runtime: &mut Runtime) -> Result<Connection> {
+        if self.closing.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Failure::new(ErrorCode::Server, "本机服务正在停止"));
+        }
         if let Some(process) = &mut runtime.process {
             if matches!(process.child.try_wait(), Ok(None)) {
                 return Ok(process.connection.clone());
             }
             runtime.process = None;
+            self.child_pid
+                .store(0, std::sync::atomic::Ordering::Release);
             self.cleanup();
         }
         runtime
@@ -407,11 +425,13 @@ impl Model {
                 let connection = process.connection.clone();
                 runtime.process = Some(process);
                 runtime.failures.clear();
-                runtime.last_use = Instant::now();
+                *self.last_use.lock().unwrap() = Instant::now();
                 self.set_status(&runtime.quant, "ready", None);
                 Ok(connection)
             }
             Err(err) => {
+                self.child_pid
+                    .store(0, std::sync::atomic::Ordering::Release);
                 self.cleanup();
                 runtime.failures.push(Instant::now());
                 self.set_status(&runtime.quant, "error", Some(&err.detail));
@@ -422,8 +442,11 @@ impl Model {
 
     pub fn mark_starting(&self) {
         let mut state = self.state.lock().unwrap();
-        if self.external.is_none() && state["state"] == "stopped" {
+        if self.external.is_none() && matches!(state["state"].as_str(), Some("stopped" | "error")) {
             state["state"] = json!("starting");
+            if let Some(map) = state.as_object_mut() {
+                map.remove("detail");
+            }
         }
     }
 
@@ -433,6 +456,7 @@ impl Model {
         }
         let _access = self.access.read().await;
         let mut runtime = self.runtime.lock().await;
+        runtime.failures.clear();
         let _ = self.start(&mut runtime).await;
     }
 
@@ -454,8 +478,8 @@ impl Model {
             connection.complete(&self.client, prompt)
         })
         .await;
-        if self.external.is_none() {
-            self.runtime.lock().await.last_use = Instant::now();
+        if self.external.is_none() && result.is_ok() {
+            *self.last_use.lock().unwrap() = Instant::now();
         }
         result.map_err(|err| match err {
             translation::Failure::Model(error)
@@ -480,6 +504,8 @@ impl Model {
             {
                 let _ = process.child.kill().await;
             }
+            self.child_pid
+                .store(0, std::sync::atomic::Ordering::Release);
             self.cleanup();
         }
         self.set_status(&runtime.quant, "stopped", None);
@@ -498,13 +524,17 @@ impl Model {
             if let Some(process) = &mut runtime.process {
                 if !matches!(process.child.try_wait(), Ok(None)) {
                     runtime.process = None;
+                    self.child_pid
+                        .store(0, std::sync::atomic::Ordering::Release);
                     self.cleanup();
                     self.set_status(
                         &runtime.quant,
                         "stopped",
                         Some("模型服务意外退出，下次请求会重新启动"),
                     );
-                } else if !self.idle.is_zero() && runtime.last_use.elapsed() >= self.idle {
+                } else if !self.idle.is_zero()
+                    && self.last_use.lock().unwrap().elapsed() >= self.idle
+                {
                     self.stop(&mut runtime).await;
                 }
             }
@@ -512,9 +542,25 @@ impl Model {
     }
 
     pub async fn close(&self) {
-        let _access = self.access.write().await;
-        let mut runtime = self.runtime.lock().await;
-        self.stop(&mut runtime).await;
+        // 不阻塞等待 access.write()：先立刻给子进程发 SIGTERM 打断在途 HTTP 请求，避免退出卡死残留孤儿进程
+        self.closing
+            .store(true, std::sync::atomic::Ordering::Release);
+        let pid = self.child_pid.load(std::sync::atomic::Ordering::Acquire);
+        if pid > 1 {
+            terminate(pid);
+        }
+        if let Ok(mut runtime) = timeout(Duration::from_secs(5), self.runtime.lock()).await {
+            self.stop(&mut runtime).await;
+        } else {
+            if pid > 1 && unsafe { libc::kill(pid, 0) } == 0 {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            self.child_pid
+                .store(0, std::sync::atomic::Ordering::Release);
+            self.cleanup();
+        }
     }
 
     pub fn list(&self) -> Value {
@@ -589,6 +635,15 @@ impl Model {
                     format!("换成 {name} 失败，已退回 {old}：{detail}"),
                 ));
             }
+        } else if runtime.process.is_none() {
+            runtime.failures.clear();
+            if let Err(error) = self.start(&mut runtime).await {
+                return Err((
+                    500,
+                    "switch-failed",
+                    format!("启动 {name} 失败：{}", error.detail),
+                ));
+            }
         }
         let mut value = self.list();
         value["model"] = self.status().await;
@@ -630,6 +685,15 @@ async fn recover(pidfile: &Path, keyfile: &Path) {
     }
     terminate(pid);
     for _ in 0..50 {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+    for _ in 0..10 {
         if unsafe { libc::kill(pid, 0) } != 0 {
             break;
         }

@@ -28,21 +28,37 @@ pub fn new_key() -> io::Result<String> {
 }
 
 pub fn api_key(path: &Path) -> io::Result<String> {
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .open(path)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    let key = fs::read_to_string(path)?;
-    let key = key.trim();
-    if !key.is_empty() {
-        return Ok(key.into());
+    if let Ok(raw) = fs::read_to_string(path) {
+        let existing = ait_core::trim(&raw);
+        if !existing.is_empty() {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            return Ok(existing.into());
+        }
     }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
     let key = new_key()?;
-    file.write_all(key.as_bytes())?;
-    Ok(key)
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    tmp.write_all(key.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    match tmp.persist_noclobber(path) {
+        Ok(_) => Ok(key),
+        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
+            let raw = fs::read_to_string(path)?;
+            let existing = ait_core::trim(&raw);
+            if !existing.is_empty() {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+                Ok(existing.into())
+            } else {
+                // 已有空文件时原子替换
+                err.file.persist(path).map_err(|e| e.error)?;
+                Ok(key)
+            }
+        }
+        Err(err) => Err(err.error),
+    }
 }
 
 pub struct Log {

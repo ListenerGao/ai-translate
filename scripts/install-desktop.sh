@@ -34,6 +34,7 @@ ensure_identity() {
     local pw tmp p12pw before
     pw="$(cat "$SIGN_DIR/keychain-password")"
     tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
     cat >"$tmp/cert.cnf" <<EOF
 [req]
 distinguished_name = dn
@@ -57,7 +58,6 @@ EOF
     security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pw" "$KEYCHAIN" >/dev/null
     # create-keychain 会把新钥匙串加进搜索列表：恢复原样
     restore_search_list "$before"
-    rm -rf "$tmp"
   )
 }
 
@@ -73,17 +73,28 @@ restore_search_list() {
   security list-keychains -d user -s "${list[@]}"
 }
 
-# codesign 只在搜索列表里找私钥：签名时临时加入单独的钥匙串，签完（出错时也一样）恢复
-sign() {
+# codesign 只在搜索列表里找私钥：批量签名时仅加入并恢复一次钥匙串搜索列表
+sign_batch() {
+  [[ $# -gt 0 ]] || { echo "缺少待签名路径" >&2; exit 2; }
   ensure_identity
-  local before
+  local before rc=0 err=""
   before="$(security list-keychains -d user)"
-  security unlock-keychain -p "$(cat "$SIGN_DIR/keychain-password")" "$KEYCHAIN"
-  restore_search_list "$before"$'\n'"\"$KEYCHAIN\""
-  local rc=0
-  codesign --force --sign "$IDENTITY" "$1" 2>/dev/null || rc=$?
-  restore_search_list "$before"
-  [[ $rc -eq 0 ]] || { echo "签名失败：$1" >&2; exit 1; }
+  (
+    trap 'restore_search_list "$before"' EXIT
+    security unlock-keychain -p "$(cat "$SIGN_DIR/keychain-password")" "$KEYCHAIN"
+    restore_search_list "$before"$'\n'"\"$KEYCHAIN\""
+    for target in "$@"; do
+      if ! err="$(codesign --force --sign "$IDENTITY" "$target" 2>&1)"; then
+        echo "签名失败：$target" >&2
+        [[ -n "$err" ]] && echo "$err" >&2
+        exit 1
+      fi
+    done
+  )
+}
+
+sign() {
+  sign_batch "$@"
 }
 
 build() {
@@ -153,7 +164,7 @@ case "${1:-}" in
   uninstall) uninstall ;;
   sign)
     shift
-    for path in "$@"; do sign "$path"; done
+    sign_batch "$@"
     ;;
   *)
     echo "用法：scripts/install-desktop.sh build | install | uninstall | sign <路径>…" >&2

@@ -9,7 +9,7 @@ use ait_core::{
 use client::{Connection, Results};
 use std::{
     env, fs,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -62,6 +62,7 @@ struct Options {
     bilingual: bool,
     help: bool,
     version: bool,
+    after_dash: bool,
     args: Vec<String>,
 }
 
@@ -76,11 +77,13 @@ impl Options {
             bilingual: false,
             help: false,
             version: false,
+            after_dash: false,
             args: Vec::new(),
         };
         let mut args = env::args().skip(1);
         while let Some(arg) = args.next() {
             if arg == "--" {
+                options.after_dash = true;
                 options.args.extend(args);
                 break;
             }
@@ -111,8 +114,11 @@ impl Options {
         if language_name(&options.to).is_none() {
             return Err(Error::usage(format!("不支持的目标语言：{}", options.to)));
         }
-        if options.from != "auto" && language_name(&options.from).is_none() {
+        if !options.from.eq_ignore_ascii_case("auto") && language_name(&options.from).is_none() {
             return Err(Error::usage(format!("不支持的原文语言：{}", options.from)));
+        }
+        if options.from.eq_ignore_ascii_case("auto") {
+            options.from = "auto".into();
         }
         Ok(options)
     }
@@ -121,8 +127,13 @@ impl Options {
         let Some(path) = &self.glossary else {
             return Ok(Vec::new());
         };
-        let text = fs::read_to_string(path)
-            .map_err(|_| Error::usage(format!("找不到术语表文件：{path}")))?;
+        let text = fs::read_to_string(path).map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => Error::usage(format!("找不到术语表文件：{path}")),
+            io::ErrorKind::InvalidData => {
+                Error::usage(format!("术语表文件不是 UTF-8 编码：{path}"))
+            }
+            _ => Error::usage(format!("无法读取术语表文件：{path}")),
+        })?;
         let parsed = glossary::parse(&text);
         if !parsed.errors.is_empty() {
             let errors = parsed
@@ -144,9 +155,11 @@ async fn translate_text(options: &Options) -> Result<u8, Error> {
             println!("{HELP}");
             return Ok(1);
         }
+        use tokio::io::AsyncReadExt;
         let mut text = String::new();
-        io::stdin()
+        tokio::io::stdin()
             .read_to_string(&mut text)
+            .await
             .map_err(|_| Error::usage("无法读取标准输入"))?;
         text
     } else {
@@ -266,10 +279,11 @@ async fn translate_file(options: &Options) -> Result<u8, Error> {
     if !path.is_file() {
         return Err(Error::usage(format!("不是文件：{file}")));
     }
-    let source = fs::read_to_string(path).map_err(|_| {
-        Error::usage(format!(
+    let source = fs::read_to_string(path).map_err(|err| match err.kind() {
+        io::ErrorKind::InvalidData => Error::usage(format!(
             "{file} 不是 UTF-8 编码：先转成 UTF-8 再翻（如 iconv -f GBK -t UTF-8 原文件 > 新文件）"
-        ))
+        )),
+        _ => Error::usage(format!("无法读取文件：{file}")),
     })?;
     let target = destination(path, options)?;
     let doc = if ext == "srt" {
@@ -329,14 +343,17 @@ async fn run() -> Result<u8, Error> {
         println!("ait {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
-    match options.args.first().map(String::as_str) {
-        Some("status") => {
-            Connection::connect()?.status().await?;
-            Ok(0)
+    if !options.after_dash {
+        match options.args.first().map(String::as_str) {
+            Some("status") if options.args.len() == 1 => {
+                Connection::connect()?.status().await?;
+                return Ok(0);
+            }
+            Some("translate") => return translate_file(&options).await,
+            _ => {}
         }
-        Some("translate") => translate_file(&options).await,
-        _ => translate_text(&options).await,
     }
+    translate_text(&options).await
 }
 
 #[tokio::main(flavor = "current_thread")]

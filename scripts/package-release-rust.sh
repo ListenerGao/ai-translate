@@ -2,7 +2,7 @@
 # 打 Rust 版 Apple Silicon 发布包（Goal 10 CP6）：
 # App 自带原生 arm64 的 AITranslate、aitd、ait 和固定版本 llama-server，不含 Node.js 和旧服务脚本。
 # 用法：scripts/package-release-rust.sh [--no-zip]
-# 产出：release/AI-Translate-<版本>-rust-macos-arm64.zip（不覆盖旧版发布包）
+# 产出：release/AI-Translate-<版本>-macos-arm64.zip
 set -euo pipefail
 
 ZIP=true
@@ -21,13 +21,13 @@ LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_TAG/ll
 INFO="$ROOT/apps/desktop/Info.plist"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INFO")"
 BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$INFO")"
-NAME="AI-Translate-$VERSION-rust-macos-arm64"
+NAME="AI-Translate-$VERSION-macos-arm64"
 STAGE="$OUT/$NAME"
 APP="$STAGE/AI Translate.app"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 BIN="$TARGET_DIR/release"
 
-# 按 .nvmrc 找 nvm 里的 Node（仅构建插件 Wasm 接入层用，不打进发布包）
+# 按 .nvmrc 找 nvm 里的 Node（仅构建纯 TS 浏览器插件用，不打进发布包）
 node_path() {
   if command -v node >/dev/null 2>&1; then
     local ver
@@ -80,20 +80,28 @@ check_binary() {
   fi
 }
 
-node="$(node_path)"
-[[ -x "$node" ]] || { echo "找不到 Node $(cat "$ROOT/.nvmrc")" >&2; exit 1; }
 commit="$(GIT_CONFIG_GLOBAL=/dev/null git -C "$ROOT" rev-parse --short HEAD)"
 dirty="$([[ -n "$(GIT_CONFIG_GLOBAL=/dev/null git -C "$ROOT" status --porcelain)" ]] && echo true || echo false)"
 rustc_version="$(rustc --version)"
 
+# 校验 Cargo workspace 版本与 Info.plist 一致
+cargo_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
+[[ "$cargo_ver" == "$VERSION" ]] || { echo "Cargo.toml 版本（$cargo_ver）与 Info.plist（$VERSION）不一致" >&2; exit 1; }
+
 echo "1/6 构建插件（纯 TypeScript）"
 if [[ "${AIT_SKIP_EXT_BUILD:-0}" != "1" ]]; then
+  node="$(node_path)"
+  [[ -x "$node" ]] || { echo "找不到 Node $(cat "$ROOT/.nvmrc")" >&2; exit 1; }
   "$node" "$ROOT/apps/extension/build.mjs" >/dev/null
 fi
 [[ -f "$ROOT/apps/extension/dist/manifest.json" ]] || { echo "缺少插件构建产物" >&2; exit 1; }
+ext_ver="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/apps/extension/dist/manifest.json")"
+[[ "$ext_ver" == "$VERSION" ]] || { echo "插件 dist/manifest.json 版本（$ext_ver）与 Info.plist（$VERSION）不一致，请重新构建插件" >&2; exit 1; }
 
 echo "2/6 构建 Rust 桌面端、aitd 和 ait（release）"
-cargo build --manifest-path "$ROOT/Cargo.toml" --locked --release -p ai-translate-desktop -p aitd -p ait >/dev/null
+# 桌面端（需 rustls 下载模型）与仅连本机的 aitd/ait 分开构建，避免 Cargo feature unification 把 rustls 编进 aitd/ait
+cargo build --manifest-path "$ROOT/Cargo.toml" --locked --release -p aitd -p ait >/dev/null
+cargo build --manifest-path "$ROOT/Cargo.toml" --locked --release -p ai-translate-desktop >/dev/null
 for name in AITranslate aitd ait; do
   [[ -x "$BIN/$name" ]] || { echo "缺少构建产物：$BIN/$name" >&2; exit 1; }
   check_binary "$BIN/$name"
@@ -136,11 +144,14 @@ while IFS= read -r file; do
     cp "$llama_dir/$(readlink "$llama_dir/$file")" "$helpers/llama/"
   fi
 done < <(llama_files "$llama_dir")
+while IFS= read -r -d '' lib; do
+  check_binary "$lib"
+done < <(find "$helpers/llama" -type f -name '*.dylib' -print0)
 cp "$llama_dir/LICENSE" "$licenses/llama.cpp-LICENSE"
 cp "$ROOT/LICENSE" "$licenses/ai-translate-LICENSE"
 
-# 导出静态链接的 Rust 第三方 crate 许可清单
-cargo metadata --manifest-path "$ROOT/Cargo.toml" --locked --offline --format-version 1 | python3 -c '
+# 导出静态链接的 Rust 第三方 crate 许可清单（限定 Apple Silicon macOS 目标平台）
+cargo metadata --manifest-path "$ROOT/Cargo.toml" --locked --offline --filter-platform aarch64-apple-darwin --format-version 1 | python3 -c '
 import json, sys
 meta = json.load(sys.stdin)
 ws = set(meta["workspace_members"])
@@ -195,16 +206,18 @@ Chrome / Edge 插件（网页边滑边翻、划词）
    点「复制密钥」，粘贴到插件设置的「密钥」，点「保存」，再点「测试连接」。
 4. 插件要 AI Translate 开着才能翻译（本机翻译服务由它启动）；关掉后插件会提示打开它。
 
-划词翻译
+划词翻译与翻译窗口
+默认目标语言为「自动翻译」（原文英文自动译为简体中文，原文中文自动译为英语），也可随时手动切换。
 在任何 App 里选中文字按 ⌥D，鼠标旁边弹出译文；第一次按时按提示到「系统设置 → 隐私与安全性 → 辅助功能」打开 AI Translate。
 按 ⌥A 打开翻译窗口；快捷键在「设置 → 快捷键」里改。
 
 命令行（可选）
-「设置 → 通用」点「安装命令行工具」，终端里就能用 ait，比如 ait "Hello world"。
+「设置 → 通用」点「安装」，终端里就能用 ait，比如 ait "Hello world"。
 
 更新与回退
 退出 AI Translate，用新版本替换「应用程序」里的 App 再打开；模型、缓存、术语表、设置、快捷键和密钥均兼容保留。
-如需回退旧版，退出本版 App 后重新启动旧版 App 即可继续复用同一份数据。
+用插件的话，同步替换「Chrome 插件」文件夹后，在 chrome://extensions 点 AI Translate 的刷新按钮。
+若 8790 端口被占用，App 会自动换端口，请到「设置 → 翻译服务」核对并复制服务地址。
 
 隐私
 翻译全部在本机完成。只有下载模型时联网（Hugging Face 或你填的镜像），不发送任何翻译内容。
@@ -219,7 +232,7 @@ AI Translate 自己的代码以 MIT 许可证发布（见 \`LICENSE\`）。本�
 | 组件 | 版本 | 用途 | 许可证 |
 |---|---|---|---|
 | llama.cpp | $LLAMA_TAG（官方 macOS arm64 发布包） | 运行翻译模型（llama-server 和它的动态库） | MIT（见 \`llama.cpp-LICENSE\`） |
-| Rust 第三方 crates | 锁定于 \`Cargo.lock\` | 桌面界面绑定、本机 HTTP 服务、SQLite 缓存、Wasm 共享核心与 CLI | MIT / Apache-2.0 / Unicode-3.0 等宽松许可（完整清单见 \`rust-crates-NOTICES.txt\`） |
+| Rust 第三方 crates | 锁定于 \`Cargo.lock\` | 桌面界面绑定、本机 HTTP 服务、SQLite 缓存与命令行工具 | MIT / Apache-2.0 / Unicode-3.0 等宽松许可（完整清单见 \`rust-crates-NOTICES.txt\`） |
 
 模型 Index-Translate-2B 不在包里，由 App 从 Hugging Face（IndexTeam/Index-Translate-2B-GGUF）下载，使用条款以它在 Hugging Face 上的说明为准。
 EOF

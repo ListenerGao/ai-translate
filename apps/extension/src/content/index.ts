@@ -53,7 +53,11 @@ auto.start();
 
 chrome.runtime.onMessage.addListener((msg: TabCommand, _sender, sendResponse: (status: TabStatus) => void) => {
   if (retired) return false;
-  const reply = () => void loadSettings().then((s) => sendResponse({ active: session.active, source: session.source, target: session.targetFor(s) }));
+  const fallback = (): TabStatus => ({ active: session.active, source: session.source, target: "zh" });
+  const reply = () =>
+    void loadSettings()
+      .then((s) => sendResponse({ active: session.active, source: session.source, target: session.targetFor(s) }))
+      .catch(() => sendResponse(fallback()));
   if (msg.type === "status") {
     reply();
     return true;
@@ -61,20 +65,23 @@ chrome.runtime.onMessage.addListener((msg: TabCommand, _sender, sendResponse: (s
   if (msg.type === "detect") {
     void loadSettings()
       .then((s) => detectPage(session.targetFor(s)))
-      .then(sendResponse as (d: unknown) => void);
+      .then(sendResponse as (d: unknown) => void)
+      .catch(() => sendResponse(fallback()));
     return true;
   }
   if (msg.type === "toggle") {
     const wasActive = session.active;
     const done = wasActive ? Promise.resolve(session.stop()) : session.start();
-    void done.then(() => {
-      void (wasActive ? auto.manualOff() : auto.manualOn());
-      reply();
-    });
+    void done
+      .then(() => {
+        void (wasActive ? auto.manualOff() : auto.manualOn()).catch(() => {});
+        reply();
+      })
+      .catch(() => sendResponse(fallback()));
     return true;
   }
   if (msg.type === "set-languages") {
-    void session.setLanguages(msg.source, msg.target).then(reply);
+    void session.setLanguages(msg.source, msg.target).then(reply).catch(() => sendResponse(fallback()));
     return true;
   }
   return false;

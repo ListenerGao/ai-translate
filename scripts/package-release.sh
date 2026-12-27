@@ -25,7 +25,7 @@ LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_TAG/ll
 INFO="$ROOT/apps/desktop/Info.plist"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INFO")"
 BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$INFO")"
-NAME="AI-Translate-$VERSION-macos-arm64"
+NAME="AI-Translate-$VERSION-legacy-macos-arm64"
 STAGE="$OUT/$NAME"
 APP="$STAGE/AI Translate.app"
 

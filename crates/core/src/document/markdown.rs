@@ -128,7 +128,8 @@ fn blocks<'a>(
     let mut output = Vec::new();
     let mut i = 0;
     let mut in_list = false;
-    if let Some(&first @ ("---" | "+++")) = lines.first()
+    if depth == 0
+        && let Some(&first @ ("---" | "+++")) = lines.first()
         && let Some(end) = lines
             .iter()
             .skip(1)

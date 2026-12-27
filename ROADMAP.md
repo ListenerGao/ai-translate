@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-第三阶段：桌面应用（Swift 原生）。第三阶段已由主人验收通过（2026-10-21 17:00）：Goal 6 桌面应用骨架与翻译窗口（2026-10-20 20:51）、Goal 7 全局快捷键与划词（2026-10-21 15:56）、Goal 8 模型下载与切换（2026-10-21 17:00）。第一阶段浏览器插件（2026-10-19 15:25）、第二阶段本机服务 `aitd` 和命令行 `ait`（2026-10-20 15:34）都已由主人验收通过。
+第三阶段：桌面应用（Swift 原生）。第三阶段已由主人验收通过（2026-10-21 17:00）：Goal 6 桌面应用骨架与翻译窗口（2026-10-20 20:51）、Goal 7 全局快捷键与划词（2026-10-21 15:56）、Goal 8 模型下载与切换（2026-10-21 17:00）。第一阶段浏览器插件（2026-10-19 15:25）、第二阶段本机服务 `aitd` 和命令行 `ait`（2026-10-20 15:34）都已由主人验收通过。Rust 原生迁移（Goal 10）已合入 `main` 并完成全仓深度审查修复与瘦身，当前版本 0.2.6（Build 11）。
 
 ## 进行中
 
@@ -74,6 +74,7 @@
 
 ## 已完成
 
+- 2026-12-27 20:23 版本 0.2.6（Build 11）全仓深度审查修复与工程瘦身（原方案归档于 `docs/archive/2026-12-27-audit-fixes-and-optimizations.md`）：分三批修复 1 处 Critical 崩溃、12 处 High 缺陷及高影响边界问题 -- ① Rust 桌面端修模态弹窗期间退出 `RefCell` 双借用崩溃，零新增依赖接入 Apple `CFNetwork` 系统代理，兼容 `/Applications` 登录项与 `AppTranslocation` 拦截，补剪贴板 `nil` 容错、划词防误关、下载与设置页解耦、译文内存缓存失效、异步启动、`NSRunLoopCommonModes` 与原生语音优选；② Rust 核心、`aitd` 与 `ait` 修停服阻塞、恢复锁争用、SRT 越界、Markdown 线性解析、动态 512 KB 分批与异步 `Ctrl+C`，开启 `strip`/`thin LTO` 并拆分构建去除 `aitd`/`ait` 未用 `rustls`，三项二进制合计由 22.1 MB 降至 12.3 MB（-44.3%），正式 zip 由 19.4 MiB 降至 16.5 MiB（-14.9%），收口发布与服务脚本；③ Chrome 插件与 TS / Node 栈修「只看译文」误藏嵌套块、设置页并发覆盖、后台串行写 `siteRules`/`siteHabits`、端口隔离取消、Node `ExternalModel` 本地地址红线校验及 `ait --version` 打包版本注入。全项目版本升至 0.2.6（Build 11）
 - 2026-12-25 14:46 Rust 原生迁移与 v0.2.5（Build 10）合入 `main`（[Goal 10](goals/20261224-0437-10-rust-migration.md)）：完成 Rust 共享核心（`crates/core`）、本机服务 `aitd`（RSS 降至 ~8 MiB）、命令行 `ait` 与原生桌面应用（`apps/desktop-rust`）；桌面端还原老版样式并升级设置与关于页视觉、重构模型详情列表与禁用按钮清晰度、新增目标语言「自动翻译」（本地判定中英自动互译）；浏览器插件保留轻量纯 TypeScript 实现（168 KB，移除 Wasm）；全项目升版至 0.2.5（Build 10），原生发布包缩至 19 MiB（不含 Node.js），已在 `~/Applications/AI Translate.app` 实机验收通过并快进合入 `main`
 - 2026-12-06 20:06 桌面应用退出时联动停掉 `aitd` 与 `llama-server`：排查确认退出后仍占 2.1 GB 内存的 `llama-server` 由独立开机自启 LaunchAgent（`com.listenergao.ai-translate.aitd`）拉起，原逻辑只停发布包内置 `aitd`、不管 LaunchAgent。改动：`AitdService` 新增 PID 解析、启动（`launchctl kickstart`）、优雅停止（`launchctl kill SIGTERM` 等最多 6 秒，避免非 0 退出触发 `KeepAlive` 重拉）与联动条件判断（`AIT_URL` / `AIT_HOME` 或 `--snapshot` / `--probe` / `--download-model` 时隔离）；`AitdHosting.decide` 增加 `launchAgent` 分支；`AitdSupervisor` 与 `AppDelegate` 在打开时自动拉起已停的 LaunchAgent 并立即触发模型加载、退出时一并停止（内置进程停止等待超时同步从 3 秒放宽至 6 秒，大于 `model.ts` 关闭 `llama-server` 的 5 秒超时）；重新安装到 `~/Applications/AI Translate.app` 并由主人退出复验通过
 
@@ -94,11 +95,10 @@
 - 2026-10-22 09:48 版本 0.2.0（Build 5）：主人全新安装体验后改的文字（辅助功能弹窗、快捷键页和「模型」页说明、术语表说明、「Chrome 插件连接」分两条加粗、「通用」页说明、插件弹窗和设置页说明，命令不再从中间断开）；插件设置页不再编辑术语表，只提示在桌面应用里改；翻译失败统一说「未翻译，已保留原文」（翻译窗口、划词卡片、文件卡片、命令行）；App、插件、aitd、命令行、core 版本号都改成 0.2.0
 - 2026-10-21 22:26 aitd 找不到模型文件时的说明改成「在桌面应用的「设置 → 模型」里下载；从源码安装的，运行 scripts/download-model.sh」（复检发现原来只写了开发脚本，同事跳过新手引导时看不懂）；单测同步，`npm test` 206 条通过
 - 2026-10-21 22:04 Goal 9 收尾：按主人改写快捷键被占和不合规时的提示、快捷键页底部说明、辅助功能说明；Build 号改成 3
-- 2026-10-21 21:36 Goal 9 补充 2（主人要求）：8790 被占时 App 依次试后面的端口、上次用的优先，翻译、设置页地址、App 装的 `ait` 都跟着；插件去掉 8791 改回 8790 的旧迁移，连不上时提示核对服务地址；快捷键被占的提示改到标题右边加红色感叹号，放不下才放到下面；Build 号改成 2；`package-release.sh --no-zip` 只组装不打 zip
-- 2026-10-21 21:17 Goal 9 补充（主人要求）：「设置 → 翻译服务」加「Chrome 插件连接」，显示插件要填的本机翻译服务地址，可复制地址和密钥；App 打开或重启翻译服务时发现 8790 被别的程序占着，不再启动自己的 aitd，弹窗说明是哪个程序；新手引导、使用说明、README 同步
 
 ## 最近验证
 
+- 2026-12-27 20:23 版本 0.2.6（Build 11）三批修复与瘦身全栈回归：`npm run typecheck`、`npm run build`（插件 172 KB，独立 `ait.mjs --version` 为 0.2.6）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 全部 0 告警；`npm test` 211/211 通过；`cargo test --workspace` 27/27 通过；瘦身版 Rust `ait` + `aitd` 集成测试 20/20 与 `tests/rust-aitd.ts` 通过；`python3 tests/desktop-rust.py` 全部 11 项通过；Chrome 插件 Playwright E2E（对接 Rust `aitd`）54/54 通过（首轮捕获并修复 `blocks.ts` `<code>` 原子顺序回归）；`scripts/package-release-rust.sh` 产出 16.5 MiB 正式 zip（App 解压 41 MB，深度验签与依赖清单通过），装入 `~/Applications/AI Translate.app` 重启后 `/api/status` 返回 `version: 0.2.6`、`state: ready`。未验证：公网 Hugging Face 实下代理切换与多屏真机手测
 - 2026-12-25 10:18 Goal 10 CP4/CP6 浏览器、发布包、升级回退与基准验证（`rust` 分支，macOS 15.8.3 arm64）：Microsoft Edge 159.0.4402.72 + Rust `aitd` 跑 54 项 e2e 过 53 项（`reload.spec.ts:6` 实证 Edge 重载扩展后自动补注入新脚本，零报错）；Playwright Chromium 156.0.8078.4 54/54 全过；Chrome 120.0.6099.109 在 macOS 15.8.3 崩溃（`libswiftCore` `EXC_BAD_ACCESS`）无法启动。`scripts/package-release-rust.sh` 产出 21.35 MiB zip（无 Node/JS，arm64 仅依赖系统库，34 文件 SHA-256 匹配，`AI Translate Local Signing` 深度验签通过）。隔离演练：全新安装（纯净 PATH + Q4_K_M `--check-service` + 内置 `ait` + 发布包插件网页/划词翻译、退出双端口关闭、日志零泄漏）、旧版 0.2.4 升级到 Rust 版（Q8_0 设置、术语表保留，旧缓存 3/3 全命中且逐字一致）、回退旧版 Node（5/5 含 Rust 新增 2 条全命中且逐字一致）全部通过。CP0 基准复测（Q8_0）：Rust `aitd` 进程冷启动中位数 7.97 ms（首次验签 233.74 ms，旧版 144 ms）、首段冷翻 14.37 s（旧版 14.45 s）、热缓存 30 次 0.33 ms / P95 0.51 ms（旧版 0.45 / 1.00 ms）、20 段批量 6.21 s（旧版 7.11 s）、并发交互 679 ms / 批量 3.55 s、峰值 RSS `aitd` 8.12 MiB（旧版 44.8 MiB）/ 模型 2443.5 MiB，QA 71/71 无变化无新增问题；`cargo fmt --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过；`docs/architecture-v3.html` 浅/深色截图目视验收通过。未验证：Chrome 120（系统不兼容）、正式 App 多屏/登录项/LaunchAgent 真机实测。
 
 - 2026-12-06 20:06 桌面应用退出与重启联动 LaunchAgent：`swift test --package-path apps/desktop` 107 条全过（新增 LaunchAgent 托管决策、PID 解析、联动条件判断与停止超时用例）；`scripts/install-desktop.sh install` 安装后真机实测：退出 App 3 秒内 `AI Translate`、`aitd`、`llama-server` 均退出，`launchctl print` 显示 `state = not running`、`last exit code = 0`，8790/8791 无监听；重开 App 约 1 秒自动拉起 `aitd` 并加载 `Q8_0` 至 `/api/status` 返回 `ready`；主人手动退出后再次复核进程、端口与 LaunchAgent 均干净停止。未验证：发布包内置运行时的 6 秒超时兜底分支仅由代码核对和单测覆盖
@@ -120,5 +120,3 @@
 - 2026-10-21 22:04 主人本地验证 Goal 9 补充 2 通过：自动换端口、设置页显示的服务地址、快捷键提示位置和改写后的文字
 - 2026-10-21 21:36 Goal 9 自动换端口：Swift 单测 97 条、typecheck、`npm test` 206 条、e2e 44 条全过；`--no-zip` 组装的 App 在 8796 被 Python 占着时起到 8797（模型服务 8798），第二个实例直接用 8797 上的 aitd、设置页显示该地址，调试时不记端口，关掉后端口全空出、没有残留进程；快捷键页、关于页（Build 2）截图核对
 - 2026-10-21 21:17 Goal 9 插件连接和端口被占：Swift 单测 94 条全过；重新打包后从 zip 里的 App 实测，端口被 Python 占着时不起 aitd、数据目录不生成文件，空闲端口照常带起 aitd、`kill -9` App 后端口空出；设置页「Chrome 插件连接」和引导完成页截图核对
-- 2026-10-21 20:48 Goal 9 CP2~CP4：发布包在新目录解压后清单 35 个文件 sha256 全对、签名完整、插件文件夹能被 Chromium 加载；全新数据目录、别的端口实测：App 带起 aitd 和模型能翻译，`kill -9` 后 0.4 秒内子进程都退出，正常退出后也都停；已有 aitd 时不另起；空数据目录 → 放模型、设为当前 → 翻译正常；加下载标记后 `spctl` 拒绝；typecheck 通过，`npm test` 206 条、Swift 单测 93 条、e2e 44 条全过
-- 2026-10-21 19:00 Goal 9 CP0 实测：llama.cpp 官方 b11669 包（和 Homebrew 版同一提交）只依赖包内的库，放进模拟 App 能用 GPU，生成 124 tok/s（Homebrew 118）；esbuild 打的 aitd 单文件在没有 Homebrew、nvm 的干净环境里用 App 里的 Node 跑通翻译和缓存；由内到外签名后 `codesign --verify --deep --strict` 通过，zip 46 MB，解压后签名完整；`spctl` 对没公证的 App 一律拒绝，同事第一次打开要「仍要打开」

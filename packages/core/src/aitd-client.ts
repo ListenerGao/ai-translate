@@ -91,17 +91,27 @@ async function* readLines(res: Response): AsyncIterable<unknown> {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    for (let i = buffer.indexOf("\n"); i >= 0; i = buffer.indexOf("\n")) {
-      const line = buffer.slice(0, i).trim();
-      buffer = buffer.slice(i + 1);
-      if (line !== "") yield JSON.parse(line);
+  let doneReading = false;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) {
+        doneReading = true;
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      for (let i = buffer.indexOf("\n"); i >= 0; i = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, i).trim();
+        buffer = buffer.slice(i + 1);
+        if (line !== "") yield JSON.parse(line);
+      }
     }
+    buffer += decoder.decode();
+    if (buffer.trim() !== "") yield JSON.parse(buffer);
+  } finally {
+    if (!doneReading) await reader.cancel?.().catch(() => {});
+    reader.releaseLock?.();
   }
-  if (buffer.trim() !== "") yield JSON.parse(buffer);
 }
 
 export interface TranslateOptions {
@@ -123,6 +133,7 @@ export async function* translateLines(config: AitdConfig, req: TranslateRequest,
   } catch (err) {
     if (options.signal?.aborted) throw options.signal.reason ?? err;
     if (err instanceof TranslateError) throw err;
+    if (err instanceof DOMException && err.name === "TimeoutError") throw new TranslateError("timeout");
     throw new TranslateError("unreachable"); // 读到一半连接断了
   }
 }

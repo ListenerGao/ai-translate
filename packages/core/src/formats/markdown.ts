@@ -112,7 +112,8 @@ function parseInline(src: string): { nodes: InlineNode[]; syntax: Map<number, Sy
   const syntax = new Map<number, Syntax>();
   let nextId = 1;
 
-  const parse = (s: string): InlineNode[] => {
+  const parse = (s: string, depth = 0): InlineNode[] => {
+    if (depth >= 128) return s === "" ? [] : [{ type: "text", text: s }];
     const nodes: InlineNode[] = [];
     let text = "";
     const flush = () => {
@@ -129,7 +130,7 @@ function parseInline(src: string): { nodes: InlineNode[]; syntax: Map<number, Sy
       flush();
       const id = nextId++;
       syntax.set(id, { kind: "tag", open, close, link });
-      nodes.push({ type: "tag", id, children: parse(inner) });
+      nodes.push({ type: "tag", id, children: parse(inner, depth + 1) });
     };
 
     let i = 0;
@@ -322,7 +323,7 @@ class Parser {
   }
 
   /** offset：lines 在原文件里的起始行号（引用里的内容是去掉 > 后单独解析的） */
-  parse(lines: readonly string[], offset = 0): Block[] {
+  parse(lines: readonly string[], offset = 0, depth = 0): Block[] {
     const blocks: Block[] = [];
     const raw = (start: number) => blocks.push({ kind: "raw", start });
     const unit = (start: number, end: number, data: UnitData | null, layout: Layout) => {
@@ -332,8 +333,8 @@ class Parser {
     let i = 0;
     let inList = false;
 
-    // front matter：文件开头 --- 包住的 YAML（或 +++ 包住的 TOML）
-    if (lines[0] === "---" || lines[0] === "+++") {
+    // front matter：仅顶层文件开头 --- 包住的 YAML（或 +++ 包住的 TOML）
+    if (depth === 0 && (lines[0] === "---" || lines[0] === "+++")) {
       const end = lines.findIndex((l, j) => j > 0 && (l === lines[0] || (lines[0] === "---" && l === "...")));
       if (end > 0) for (; i <= end; i++) raw(i);
     }
@@ -406,12 +407,20 @@ class Parser {
             indent,
             lead,
             trail,
-            cells: cells.map((cell) => ({ lead: /^\s*/.exec(cell)![0], trail: /\s*$/.exec(cell)![0], raw: cell.trim(), data: this.unit(cell, offset + i) })),
+            cells: cells.map((cell) => {
+              const trimmed = cell.trim();
+              return {
+                lead: trimmed === "" ? cell : /^\s*/.exec(cell)![0],
+                trail: trimmed === "" ? "" : /\s*$/.exec(cell)![0],
+                raw: trimmed,
+                data: this.unit(cell, offset + i),
+              };
+            }),
           });
         }
         continue;
       }
-      // 引用：去掉一层 >，里面按 Markdown 再解析一遍
+      // 引用：去掉一层 >，里面按 Markdown 再解析一遍（限制递归深度防栈溢出）
       if (QUOTE.test(line)) {
         const start = i;
         const prefixes: string[] = [];
@@ -421,7 +430,11 @@ class Parser {
           prefixes.push(prefix);
           inner.push(lines[i]!.slice(prefix.length));
         }
-        blocks.push({ kind: "quote", start, prefixes, lines: inner, inner: this.parse(inner, offset + start) });
+        if (depth >= 128) {
+          for (let k = start; k < i; k++) raw(k);
+        } else {
+          blocks.push({ kind: "quote", start, prefixes, lines: inner, inner: this.parse(inner, offset + start, depth + 1) });
+        }
         continue;
       }
       // 列表项：第一行加上紧接着的续行，合成一行翻

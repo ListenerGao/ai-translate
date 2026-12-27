@@ -18,16 +18,20 @@ use objc2::{
 use objc2_app_kit::*;
 use objc2_foundation::{
     MainThreadMarker, NSDictionary, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange,
-    NSRect, NSSize, NSString, NSTimer, NSURL, NSUserDefaults,
+    NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer, NSURL, NSUserDefaults,
 };
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
     runtime::Runtime,
-    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
+    sync::{
+        mpsc::{self, UnboundedReceiver, UnboundedSender},
+        oneshot,
+    },
     task::JoinHandle,
 };
 use translation::Pane;
@@ -37,17 +41,51 @@ fn s(value: &str) -> Retained<NSString> {
     NSString::from_str(value)
 }
 
+#[derive(Clone)]
+pub struct HostInfo {
+    pub client: Aitd,
+    pub port: u16,
+    managed: bool,
+}
+
+impl HostInfo {
+    fn from_host(host: &Host) -> Self {
+        Self {
+            client: host.client.clone(),
+            port: host.port,
+            managed: host.managed(),
+        }
+    }
+    pub fn managed(&self) -> bool {
+        self.managed
+    }
+    pub fn install_cli(&self, target: &Path) -> Result<(), String> {
+        Host::install_cli_for_port(self.port, target)
+    }
+}
+
+struct ControllerState {
+    ui: RefCell<Option<Ui>>,
+    host: Arc<Mutex<Option<Host>>>,
+}
+
 define_class!(
     #[unsafe(super = NSObject)]
     #[thread_kind = MainThreadOnly]
-    #[ivars = RefCell<Option<Ui>>]
+    #[ivars = ControllerState]
     struct Controller;
 
     unsafe impl NSObjectProtocol for Controller {}
     unsafe impl NSApplicationDelegate for Controller {
         #[unsafe(method(applicationWillTerminate:))]
         fn terminate(&self,_:&NSNotification){
-            self.ivars().borrow_mut().take();
+            // 先独立释放 Host（即使当前正在某个 .runModal() 弹窗内也能安全停服，杜绝 RefCell 双重借用崩溃）
+            if let Ok(mut guard) = self.ivars().host.lock() {
+                guard.take();
+            }
+            if let Ok(mut guard) = self.ivars().ui.try_borrow_mut() {
+                guard.take();
+            }
         }
 
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
@@ -85,7 +123,7 @@ define_class!(
 
 impl Controller {
     fn with_ui(&self, action: impl FnOnce(&mut Ui)) {
-        if let Ok(mut state) = self.ivars().try_borrow_mut()
+        if let Ok(mut state) = self.ivars().ui.try_borrow_mut()
             && let Some(ui) = state.as_mut()
         {
             action(ui);
@@ -171,10 +209,22 @@ struct Ui {
     speaker: Option<system::Speaker>,
     menu_status: Option<Retained<NSMenuItem>>,
     status_job: Job,
+    start_rx: Option<oneshot::Receiver<Result<Host, String>>>,
     monitors: Vec<Retained<AnyObject>>,
     next_status: Instant,
-    host: Option<Host>,
+    host_slot: Arc<Mutex<Option<Host>>>,
+    host: Option<HostInfo>,
     rt: Runtime,
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        for monitor in self.monitors.drain(..) {
+            unsafe {
+                NSEvent::removeMonitor(&monitor);
+            }
+        }
+    }
 }
 
 fn show(window: &NSWindow) {
@@ -360,28 +410,27 @@ impl Ui {
             speaker: None,
             menu_status: None,
             status_job: Job::default(),
+            start_rx: None,
             next_status: Instant::now(),
+            host_slot: c.ivars().host.clone(),
             host: None,
             rt: Runtime::new().unwrap(),
             monitors: Vec::new(),
         }
     }
 
-    fn start(&mut self) {
-        let saved = self
-            .defaults
-            .as_ref()
-            .and_then(|d| u16::try_from(d.integerForKey(&s("aitdPort"))).ok());
-        match self.rt.block_on(Host::start(saved)) {
+    fn apply_started(&mut self, result: Result<Host, String>) {
+        match result {
             Ok(host) => {
+                let info = HostInfo::from_host(&host);
                 if let Some(d) = &self.defaults {
-                    d.setInteger_forKey(host.port as isize, &s("aitdPort"));
+                    d.setInteger_forKey(info.port as isize, &s("aitdPort"));
                 }
                 self.settings
                     .address
-                    .setStringValue(&s(&host.client.address));
+                    .setStringValue(&s(&info.client.address));
                 if self.defaults.is_some() {
-                    let client = host.client.clone();
+                    let client = info.client.clone();
                     self.status_job.start(&self.rt, |_| async move {
                         client
                             .call(reqwest::Method::GET, "/api/models", None)
@@ -389,11 +438,42 @@ impl Ui {
                             .map(Event::Models)
                     });
                 }
-                self.host = Some(host);
+                if let Ok(mut guard) = self.host_slot.lock() {
+                    *guard = Some(host);
+                }
+                self.host = Some(info);
                 self.next_status = Instant::now();
+                if !self.main.input.get().trim().is_empty() && self.main.output.get().is_empty() {
+                    self.main.schedule(Duration::ZERO);
+                }
             }
             Err(error) => self.set_error_status(&error),
         }
+    }
+
+    fn start(&mut self) {
+        if self.start_rx.is_some() {
+            return;
+        }
+        let saved = self
+            .defaults
+            .as_ref()
+            .and_then(|d| u16::try_from(d.integerForKey(&s("aitdPort"))).ok());
+        let (tx, rx) = oneshot::channel();
+        self.rt.spawn(async move {
+            let _ = tx.send(Host::start(saved).await);
+        });
+        self.start_rx = Some(rx);
+    }
+
+    #[cfg(debug_assertions)]
+    fn start_blocking(&mut self) {
+        let saved = self
+            .defaults
+            .as_ref()
+            .and_then(|d| u16::try_from(d.integerForKey(&s("aitdPort"))).ok());
+        let result = self.rt.block_on(Host::start(saved));
+        self.apply_started(result);
     }
 
     fn set_error_status(&self, text: &str) {
@@ -427,14 +507,18 @@ impl Ui {
             }
             settings::RESTART => self.restart(),
             settings::REFRESH_SERVICE => {
-                self.next_status = Instant::now();
+                if self.host.is_none() {
+                    self.start();
+                } else {
+                    self.next_status = Instant::now();
+                }
             }
             settings::MODELS if self.guide.isVisible() => {
                 self.guide.close();
                 self.settings
                     .show(&self.rt, self.host.as_ref(), settings::MODELS);
             }
-            58 | 59 => {
+            settings::RESET_KEY1 | settings::RESET_KEY2 => {
                 if let (Some(keys), Some(defaults)) = (&mut self.hotkeys, &self.defaults) {
                     self.settings.handle_reset(tag, keys, defaults);
                 }
@@ -487,9 +571,15 @@ impl Ui {
             return;
         }
         self.status_job.cancel();
+        self.start_rx = None;
         self.file.cancel();
         self.card.window.close();
-        self.host.take();
+        self.host = None;
+        if let Ok(mut guard) = self.host_slot.lock() {
+            guard.take();
+        }
+        self.main.clear_memo();
+        self.card.clear_memo();
         self.start();
         self.main.schedule(Duration::ZERO);
     }
@@ -500,8 +590,17 @@ impl Ui {
         let global = block2::RcBlock::new(|_: std::ptr::NonNull<NSEvent>| {
             OUTSIDE_CLICK.store(true, std::sync::atomic::Ordering::Relaxed);
         });
-        let local = block2::RcBlock::new(|event: std::ptr::NonNull<NSEvent>| {
-            OUTSIDE_CLICK.store(true, std::sync::atomic::Ordering::Relaxed);
+        let card_win_num = self.card.window.windowNumber();
+        let card_win = self.card.window.clone();
+        let local = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
+            let ev = unsafe { event.as_ref() };
+            // 点击落在划词卡片窗口内或其弹窗菜单内时不视为外部点击，避免选语言/点按钮后误关
+            let in_card_window = ev.windowNumber() == card_win_num;
+            let in_card_rect =
+                objc2_foundation::NSPointInRect(NSEvent::mouseLocation(), card_win.frame());
+            if !in_card_window && !in_card_rect {
+                OUTSIDE_CLICK.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             event.as_ptr()
         });
         self.monitors
@@ -513,6 +612,19 @@ impl Ui {
     }
 
     fn tick(&mut self) {
+        if let Some(rx) = &mut self.start_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.start_rx = None;
+                    self.apply_started(result);
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.start_rx = None;
+                    self.set_error_status("本机服务启动异常");
+                }
+            }
+        }
         if OUTSIDE_CLICK.swap(false, std::sync::atomic::Ordering::Relaxed)
             && !self.card.pinned
             && self.card.window.isVisible()
@@ -534,7 +646,7 @@ impl Ui {
                     .setFrameOrigin(system::card_frame(self.app.mtm(), 420., 312.).origin);
                 match system::capture() {
                     Ok(text) => self.card.input.set(&text),
-                    Err(e) => self.card.message(&e),
+                    Err(e) => self.card.set_card_error(&e),
                 }
                 self.card.window.orderFrontRegardless();
                 if self.monitors.is_empty() {
@@ -561,6 +673,10 @@ impl Ui {
         self.file.tick();
         self.settings
             .tick(&self.rt, self.host.as_ref(), self.defaults.as_deref());
+        if self.settings.take_cache_invalidation() {
+            self.main.clear_memo();
+            self.card.clear_memo();
+        }
         if let Some(event) = self.status_job.receive() {
             match event {
                 Event::Models(models) if models["models"].as_array().is_some_and(Vec::is_empty) => {
@@ -650,7 +766,10 @@ pub fn run() {
     }
     let controller: Retained<Controller> = unsafe {
         msg_send![
-            super(Controller::alloc(mtm).set_ivars(RefCell::new(None))),
+            super(Controller::alloc(mtm).set_ivars(ControllerState {
+                ui: RefCell::new(None),
+                host: Arc::new(Mutex::new(None)),
+            })),
             init
         ]
     };
@@ -672,12 +791,23 @@ pub fn run() {
         return;
     }
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    if !runtime::isolated() && system::is_translocated() {
+        app.activate();
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&s("先把 AI Translate 拖进「应用程序」文件夹"));
+        alert.setInformativeText(&s(
+            "从「下载」等位置直接打开时，系统会把 App 放到一个临时位置运行，下次就找不到了。请在访达里把 AI Translate 拖进「应用程序」，再从那里打开。",
+        ));
+        alert.addButtonWithTitle(&s("好"));
+        alert.runModal();
+        return;
+    }
     let (_status, menu_status) = menus(&controller, &app);
     let mut ui = Ui::new(&controller, app.clone());
     ui.menu_status = Some(menu_status);
     ui.start();
     ui.show_main();
-    *controller.ivars().borrow_mut() = Some(ui);
+    *controller.ivars().ui.borrow_mut() = Some(ui);
     app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     let timer = unsafe {
         NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
@@ -688,7 +818,15 @@ pub fn run() {
             true,
         )
     };
+    unsafe {
+        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+    }
     app.run();
     timer.invalidate();
-    controller.ivars().borrow_mut().take();
+    if let Ok(mut guard) = controller.ivars().host.lock() {
+        guard.take();
+    }
+    if let Ok(mut guard) = controller.ivars().ui.try_borrow_mut() {
+        guard.take();
+    }
 }

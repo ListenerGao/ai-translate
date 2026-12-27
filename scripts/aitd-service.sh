@@ -34,11 +34,23 @@ node_path() {
 }
 
 install() {
-  local node llama quant_env=""
-  node="$(node_path)"
-  [[ -x "$node" ]] || { echo "找不到 Node $(cat "$ROOT/.nvmrc")：先运行 nvm install" >&2; exit 1; }
-  llama="$(command -v llama-server || true)"
-  [[ -n "$llama" ]] || { echo "找不到 llama-server：先运行 brew install llama.cpp" >&2; exit 1; }
+  local mode="${1:-rust}" llama quant_env="" prog_args=""
+  llama="${AIT_LLAMA_SERVER:-$(command -v llama-server || true)}"
+  [[ -n "$llama" ]] || { echo "找不到 llama-server：先运行 brew install llama.cpp 或指定 AIT_LLAMA_SERVER" >&2; exit 1; }
+  if [[ "$mode" == "--node" ]]; then
+    local node
+    node="$(node_path)"
+    [[ -x "$node" ]] || { echo "找不到 Node $(cat "$ROOT/.nvmrc")：先运行 nvm install" >&2; exit 1; }
+    prog_args="<string>$node</string>
+    <string>--disable-warning=ExperimentalWarning</string>
+    <string>$ROOT/apps/server/src/main.ts</string>"
+  else
+    local bin="${CARGO_TARGET_DIR:-$ROOT/target}/release/aitd"
+    if [[ ! -x "$bin" ]]; then
+      cargo build --manifest-path "$ROOT/Cargo.toml" --locked --release -p aitd
+    fi
+    prog_args="<string>$bin</string>"
+  fi
   if loaded; then
     launchctl bootout "$DOMAIN/$LABEL"
     sleep 1
@@ -57,9 +69,7 @@ install() {
   <key>Label</key><string>$LABEL</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$node</string>
-    <string>--disable-warning=ExperimentalWarning</string>
-    <string>$ROOT/apps/server/src/main.ts</string>
+    $prog_args
   </array>
   <key>WorkingDirectory</key><string>$ROOT</string>
   <key>EnvironmentVariables</key>
@@ -96,7 +106,7 @@ EOF
 uninstall() {
   if loaded; then launchctl bootout "$DOMAIN/$LABEL"; fi
   rm -f "$PLIST"
-  echo "已卸载：不再开机自启（要用时运行 npm run aitd）"
+  echo "已卸载：不再开机自启（要用时运行 npm run aitd:rust）"
 }
 
 status() {
@@ -109,11 +119,11 @@ status() {
 }
 
 case "${1:-}" in
-  install) install ;;
+  install) install "${2:-}" ;;
   uninstall) uninstall ;;
   status) status ;;
   *)
-    echo "用法：scripts/aitd-service.sh install | uninstall | status" >&2
+    echo "用法：scripts/aitd-service.sh install [--node] | uninstall | status" >&2
     exit 2
     ;;
 esac

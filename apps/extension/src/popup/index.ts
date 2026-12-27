@@ -4,7 +4,7 @@ import { AITD_API, TranslateError, aitdHealth, aitdStatus, checkLocalEndpoint } 
 import type { PageDetection } from "../content/detect.ts";
 import { LANGUAGES, languageLabel } from "../shared/languages.ts";
 import type { RuntimeMessage, TabCommand, TabStatus } from "../shared/messages.ts";
-import { flipDisplayMode, loadSettings, saveSettings, type DisplayMode, type Settings, type SiteRule } from "../shared/settings.ts";
+import { flipDisplayMode, loadSettings, type DisplayMode, type Settings, type SiteRule } from "../shared/settings.ts";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const source = $<HTMLSelectElement>("source");
@@ -128,14 +128,10 @@ async function changeLanguages(): Promise<void> {
 }
 
 async function setRule(rule: SiteRule | "auto"): Promise<void> {
-  const settings = await loadSettings();
-  const siteRules = { ...settings.siteRules };
-  if (rule === "auto") delete siteRules[host];
-  else siteRules[host] = rule;
-  // 自己定了规则，之前记的使用习惯作废，从头算
-  const siteHabits = { ...settings.siteHabits };
-  delete siteHabits[host];
-  await saveSettings({ siteRules, siteHabits });
+  await chrome.runtime.sendMessage({
+    type: "site-state",
+    action: { kind: "set-rule", host, rule: rule === "auto" ? null : rule },
+  } satisfies RuntimeMessage);
   // 当前页面跟着规则走：选「总是翻译」就开启，选「从不翻译」就还原
   if ((rule === "always" && !active) || (rule === "never" && active)) await toggle();
 }

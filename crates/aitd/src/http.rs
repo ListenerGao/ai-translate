@@ -38,12 +38,13 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_BODY: usize = 1024 * 1024;
+const MAX_DOC_UNITS: usize = 5000;
 
 struct App {
     port: u16,
     key: [u8; 32],
     home: PathBuf,
-    glossary: Mutex<String>,
+    glossary: Mutex<(String, Vec<Entry>)>,
     model: Arc<Model>,
     queue: Arc<Queue>,
     log: Log,
@@ -64,8 +65,15 @@ fn bad(message: &str) -> Response {
 async fn read(request: Request) -> Result<String, Response> {
     let data = to_bytes(request.into_body(), MAX_BODY)
         .await
-        .map_err(|_| error(413, "too-large", "请求体超过 1024KB"))?;
-    Ok(String::from_utf8_lossy(&data).into_owned())
+        .map_err(|err| {
+            let msg = format!("{err:?}");
+            if msg.contains("LengthLimit") || msg.contains("length limit") {
+                error(413, "too-large", "请求体超过 1024KB")
+            } else {
+                bad("读取请求体失败")
+            }
+        })?;
+    String::from_utf8(data.to_vec()).map_err(|_| bad("请求体不是合法的 UTF-8"))
 }
 
 async fn object(request: Request) -> Result<Value, Response> {
@@ -78,10 +86,18 @@ async fn object(request: Request) -> Result<Value, Response> {
 }
 
 fn options(app: &App, body: &Value, batch: bool) -> Result<Options, Response> {
-    let source = body
+    let raw_source = body
         .get("source")
         .map_or(Some("auto"), Value::as_str)
         .ok_or_else(|| bad("source 应为字符串"))?;
+    let trimmed_source = trim(raw_source);
+    let source = if trimmed_source.is_empty() || trimmed_source.eq_ignore_ascii_case("auto") {
+        "auto".to_owned()
+    } else if language_name(trimmed_source).is_some() {
+        trimmed_source.to_owned()
+    } else {
+        return Err(bad("source 是不支持的语言"));
+    };
     let target = body["target"]
         .as_str()
         .filter(|code| language_name(code).is_some())
@@ -101,7 +117,10 @@ fn options(app: &App, body: &Value, batch: bool) -> Result<Options, Response> {
                 .ok()
                 .filter(|e: &Entry| !trim(&e.from).is_empty() && !trim(&e.to).is_empty())
                 .ok_or_else(|| bad(&format!("第 {} 条术语缺少 from 或 to", index + 1)))?;
-            terms.push(entry);
+            terms.push(Entry {
+                from: trim(&entry.from).into(),
+                to: trim(&entry.to).into(),
+            });
         }
     }
     let batch = match body.get("lane").map(Value::as_str) {
@@ -114,10 +133,10 @@ fn options(app: &App, body: &Value, batch: bool) -> Result<Options, Response> {
         .get("priority")
         .map_or(Some(0.0), Value::as_f64)
         .ok_or_else(|| bad("priority 应为数字"))?;
-    let saved = glossary::parse(&app.glossary.lock().unwrap()).entries;
+    let saved = app.glossary.lock().unwrap().1.clone();
     let terms = glossary::merge(&terms, &glossary::merge(&saved, &glossary::builtin()));
     Ok(Options {
-        source: source.into(),
+        source,
         target: target.into(),
         terms,
         batch,
@@ -188,6 +207,16 @@ fn stream(app: Arc<App>, body: Value, is_document: bool) -> Response {
                 400,
                 json!({"error":{"code":"format","line":err.line,"message":format!("第 {} 行格式不对：{}",err.line,err.message)}}),
             );
+        }
+        let unit_count = if format == "srt" {
+            document::srt::parse(text)
+                .map(|d| d.units().count())
+                .unwrap_or(0)
+        } else {
+            document::markdown::parse(text).units().count()
+        };
+        if unit_count > MAX_DOC_UNITS {
+            return bad(&format!("文档段落超过 {MAX_DOC_UNITS} 段，请拆分后再翻译"));
         }
         tokio::spawn(async move {
             let text = body["text"].as_str().unwrap();
@@ -283,7 +312,9 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or_default();
-    if host != format!("127.0.0.1:{}", app.port) && host != format!("localhost:{}", app.port) {
+    if !host.eq_ignore_ascii_case(&format!("127.0.0.1:{}", app.port))
+        && !host.eq_ignore_ascii_case(&format!("localhost:{}", app.port))
+    {
         return error(403, "forbidden", "只接受发往 127.0.0.1 或 localhost 的请求");
     }
     if headers
@@ -326,7 +357,7 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
             };
             stream(app, body, path == "/api/translate-document")
         }
-        (&Method::GET, "/api/glossary") => app.glossary.lock().unwrap().clone().into_response(),
+        (&Method::GET, "/api/glossary") => app.glossary.lock().unwrap().0.clone().into_response(),
         (&Method::PUT, "/api/glossary") => {
             let text = match read(request).await {
                 Ok(text) => text,
@@ -339,12 +370,18 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
                     json!({"error":{"code":"invalid-glossary","message":"术语表有错误，没有保存","lines":parsed.errors}}),
                 );
             }
-            let mut current = app.glossary.lock().unwrap();
-            if storage::write(&app.home.join("glossary.txt"), &text).is_err() {
+            let path = app.home.join("glossary.txt");
+            let write_text = text.clone();
+            let written = tokio::task::spawn_blocking(move || storage::write(&path, &write_text))
+                .await
+                .ok()
+                .is_some_and(|r| r.is_ok());
+            if !written {
                 return error(500, "internal", "术语表保存失败");
             }
-            *current = text;
-            reply(200, json!({"entries":parsed.entries.len()}))
+            let count = parsed.entries.len();
+            *app.glossary.lock().unwrap() = (text, parsed.entries);
+            reply(200, json!({"entries":count}))
         }
         (&Method::POST, "/api/model/load") => {
             app.log.event("model-load-requested", json!({}));
@@ -446,13 +483,14 @@ pub async fn serve() -> Result<(), String> {
     let key = storage::api_key(&home.join("api-key")).map_err(|_| "无法读取或生成密钥")?;
     let model = Model::new(&home, &key)?;
     let cache = Cache::open(&home.join("cache.db")).map_err(|_| "无法打开缓存")?;
-    let glossary = fs::read_to_string(home.join("glossary.txt")).unwrap_or_default();
+    let glossary_text = fs::read_to_string(home.join("glossary.txt")).unwrap_or_default();
+    let glossary_entries = glossary::parse(&glossary_text).entries;
     let queue = Queue::new(model.clone(), cache);
     let app = Arc::new(App {
         port,
         home,
         log,
-        glossary: Mutex::new(glossary),
+        glossary: Mutex::new((glossary_text, glossary_entries)),
         model: model.clone(),
         queue,
         key: Sha256::digest(key.as_bytes()).into(),

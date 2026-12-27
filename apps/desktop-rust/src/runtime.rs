@@ -129,7 +129,7 @@ impl Host {
                 continue;
             }
             let client = Aitd::new(&format!("http://127.0.0.1:{port}"), &home)?;
-            if client.health().await.is_ok() && client.status().await.is_ok() {
+            if client.health().await.is_ok() && client.probe_status().await.is_ok() {
                 return Ok(Self {
                     client,
                     port,
@@ -140,23 +140,33 @@ impl Host {
         }
         let port = available.ok_or("翻译服务端口已被占用")?;
         let client = Aitd::new(&format!("http://127.0.0.1:{port}"), &home)?;
-        if agent && free(8790) {
-            if !launchctl(&["kickstart", &agent_target()]) {
-                return Err("无法启动本机服务".into());
-            }
+        if agent && free(8790) && launchctl(&["kickstart", &agent_target()]) {
             let mut host = Self {
                 client: Aitd::new("http://127.0.0.1:8790", &home)?,
                 port: 8790,
                 process: None,
                 agent: true,
             };
-            host.wait_ready().await?;
-            // 刚拉起 LaunchAgent 时立即触发模型加载，不等开机自启的 60 秒延时。
-            let _ = host
-                .client
-                .call(reqwest::Method::POST, "/api/model/load", None)
-                .await;
-            return Ok(host);
+            if host.wait_ready().await.is_ok() {
+                // 仅在已有本地模型时立即触发模型加载，避免全新安装无模型时立刻进入 error 态。
+                let has_models = host
+                    .client
+                    .call(reqwest::Method::GET, "/api/models", None)
+                    .await
+                    .ok()
+                    .and_then(|v| v["models"].as_array().map(|a| !a.is_empty()))
+                    .unwrap_or(false);
+                if has_models {
+                    let _ = host
+                        .client
+                        .call(reqwest::Method::POST, "/api/model/load", None)
+                        .await;
+                }
+                return Ok(host);
+            }
+            if helpers().is_none() {
+                return Err("无法启动本机服务".into());
+            }
         }
         let dir = helpers().ok_or("未找到内置 aitd，请先启动本机服务")?;
         let llama = env::var_os("AIT_LLAMA_SERVER")
@@ -196,7 +206,7 @@ impl Host {
     }
 
     async fn wait_ready(&mut self) -> Result<(), String> {
-        for _ in 0..50 {
+        for _ in 0..100 {
             if self
                 .process
                 .as_mut()
@@ -222,20 +232,33 @@ impl Host {
             .filter(|path| path.is_file())
     }
 
-    pub fn install_cli(&self, target: &Path) -> Result<(), String> {
+    pub fn install_cli_for_port(port: u16, target: &Path) -> Result<(), String> {
         let bin = Self::cli_path().ok_or("找不到内置命令行工具")?;
-        if target.exists() {
-            return Err("命令行入口已存在，请先确认是否替换".into());
+        Self::install_cli_with_bin(port, &bin, target)
+    }
+
+    fn install_cli_with_bin(port: u16, bin: &Path, target: &Path) -> Result<(), String> {
+        let mut overwrite = false;
+        if let Ok(meta) = target.symlink_metadata() {
+            let is_ours = meta.file_type().is_file()
+                && std::fs::read_to_string(target).is_ok_and(|content| {
+                    content.contains("# 由 AI Translate 桌面应用安装的 ait 启动脚本")
+                        || content.contains("# ai-translate ait 启动脚本")
+                });
+            if !is_ours {
+                return Err("命令行入口已存在且不是 AI Translate 创建的，请先确认是否替换".into());
+            }
+            overwrite = true;
         }
         let parent = target.parent().ok_or("安装目录无效")?;
         std::fs::create_dir_all(parent).map_err(|_| "无法创建命令行目录")?;
         let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
         let script = format!(
             "#!/bin/sh\n# 由 AI Translate 桌面应用安装的 ait 启动脚本\nif [ -z \"$AIT_URL\" ]; then\n  port=$(defaults read com.listenergao.ai-translate.desktop aitdPort 2>/dev/null) || port={}\n  export AIT_URL=\"http://127.0.0.1:$port\"\nfi\nexec {} \"$@\"\n",
-            self.port,
+            port,
             quote(&bin.to_string_lossy())
         );
-        crate::data::save_text(target, &script, false)?;
+        crate::data::save_text(target, &script, overwrite)?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755))
             .map_err(|_| "无法设置命令行权限".into())
@@ -254,7 +277,7 @@ impl Drop for Host {
         if let Some(mut child) = self.process.take() {
             drop(child.stdin.take());
             let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(6) {
+            while start.elapsed() < Duration::from_secs(4) {
                 if child.try_wait().ok().flatten().is_some() {
                     return;
                 }
@@ -265,12 +288,14 @@ impl Drop for Host {
                 libc::kill(child.id() as i32, libc::SIGTERM);
             }
             let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(6) {
+            while start.elapsed() < Duration::from_secs(4) {
                 if child.try_wait().ok().flatten().is_some() {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -285,5 +310,25 @@ mod tests {
             [8794, 8790, 8791, 8792, 8793, 8795, 8796, 8797, 8798, 8799]
         );
         assert_eq!(candidates(65535, None), [65535]);
+    }
+
+    #[test]
+    fn install_cli_overwrites_own_marker_and_protects_foreign() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ait");
+        let bin = dir.path().join("bin-ait");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        Host::install_cli_with_bin(8790, &bin, &target).unwrap();
+        // 旧版或同款自有启动脚本允许升级覆写
+        Host::install_cli_with_bin(8792, &bin, &target).unwrap();
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("port=8792")
+        );
+        // 非本项目脚本禁止覆盖
+        let foreign = dir.path().join("foreign-ait");
+        std::fs::write(&foreign, "#!/bin/sh\necho custom\n").unwrap();
+        assert!(Host::install_cli_with_bin(8790, &bin, &foreign).is_err());
     }
 }

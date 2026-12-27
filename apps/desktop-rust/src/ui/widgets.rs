@@ -26,7 +26,7 @@ pub fn brand_text_color() -> Retained<NSColor> {
 }
 
 pub fn paragraph_highlight_color() -> Retained<NSColor> {
-    rgb(0x2852C8, 0.14)
+    dynamic_alpha(0x2852C8, 0.14, 0x5B86FF, 0.24)
 }
 
 pub fn dynamic_color(light_hex: u32, dark_hex: u32) -> Retained<NSColor> {
@@ -39,30 +39,49 @@ pub fn dynamic_alpha(
     dark_hex: u32,
     dark_a: f64,
 ) -> Retained<NSColor> {
-    let light = rgb(light_hex, light_a);
-    let dark = rgb(dark_hex, dark_a);
-    let block = block2::RcBlock::new(
-        move |appearance: NonNull<NSAppearance>| -> NonNull<NSColor> {
-            let app = unsafe { appearance.as_ref() };
-            let dark_name = unsafe { NSAppearanceNameDarkAqua };
-            let aqua_name = unsafe { NSAppearanceNameAqua };
-            let names = NSArray::from_slice(&[dark_name, aqua_name]);
-            let is_dark = app
-                .bestMatchFromAppearancesWithNames(&names)
-                .is_some_and(|matched| matched.to_string() == dark_name.to_string());
-            if is_dark {
-                NonNull::from(&*dark)
-            } else {
-                NonNull::from(&*light)
-            }
-        },
-    );
-    unsafe {
-        let cls = objc2::runtime::AnyClass::get(c"NSColor").unwrap();
-        let raw: Option<Retained<NSColor>> =
-            msg_send![cls, colorWithName: Option::<&NSString>::None, dynamicProvider: &*block];
-        raw.unwrap()
+    type ColorKey = (u32, u16, u32, u16);
+    type ColorMap = std::collections::HashMap<ColorKey, Retained<NSColor>>;
+    thread_local! {
+        static CACHE: std::cell::RefCell<ColorMap> = std::cell::RefCell::new(ColorMap::new());
     }
+    let key = (
+        light_hex,
+        (light_a * 1000.0).round() as u16,
+        dark_hex,
+        (dark_a * 1000.0).round() as u16,
+    );
+    CACHE.with(|cache| {
+        if let Some(color) = cache.borrow().get(&key) {
+            return color.clone();
+        }
+        let light = rgb(light_hex, light_a);
+        let dark = rgb(dark_hex, dark_a);
+        let dark_name = unsafe { NSAppearanceNameDarkAqua };
+        let aqua_name = unsafe { NSAppearanceNameAqua };
+        let names = NSArray::from_slice(&[dark_name, aqua_name]);
+        let block = block2::RcBlock::new(
+            move |appearance: NonNull<NSAppearance>| -> NonNull<NSColor> {
+                let app = unsafe { appearance.as_ref() };
+                let dark_name = unsafe { NSAppearanceNameDarkAqua };
+                let is_dark = app
+                    .bestMatchFromAppearancesWithNames(&names)
+                    .is_some_and(|matched| &*matched == dark_name);
+                if is_dark {
+                    NonNull::from(&*dark)
+                } else {
+                    NonNull::from(&*light)
+                }
+            },
+        );
+        let color = unsafe {
+            let cls = objc2::runtime::AnyClass::get(c"NSColor").unwrap();
+            let raw: Option<Retained<NSColor>> =
+                msg_send![cls, colorWithName: Option::<&NSString>::None, dynamicProvider: &*block];
+            raw.unwrap()
+        };
+        cache.borrow_mut().insert(key, color.clone());
+        color
+    })
 }
 
 pub fn settings_sidebar_color() -> Retained<NSColor> {
@@ -803,6 +822,16 @@ define_class!(
             if dropped_file(&info.draggingPasteboard()).is_some(){NSDragOperation::Copy}
             else{unsafe{msg_send![super(self),draggingEntered:info]}}
         }
+        #[unsafe(method(draggingUpdated:))]
+        fn dragging_updated(&self,info:&ProtocolObject<dyn NSDraggingInfo>)->NSDragOperation{
+            if dropped_file(&info.draggingPasteboard()).is_some(){NSDragOperation::Copy}
+            else{unsafe{msg_send![super(self),draggingUpdated:info]}}
+        }
+        #[unsafe(method(prepareForDragOperation:))]
+        fn prepare_for_drag(&self,info:&ProtocolObject<dyn NSDraggingInfo>)->bool{
+            if dropped_file(&info.draggingPasteboard()).is_some(){true}
+            else{unsafe{msg_send![super(self),prepareForDragOperation:info]}}
+        }
         #[unsafe(method(performDragOperation:))]
         fn perform_drag(&self,info:&ProtocolObject<dyn NSDraggingInfo>)->bool{
             let Some(path)=dropped_file(&info.draggingPasteboard()) else{
@@ -953,19 +982,43 @@ impl Editor {
         self.scroll.reflectScrolledClipView(&clip);
     }
     pub fn ranges(&self, parts: &[String]) -> Vec<NSRange> {
-        let text = self.get();
+        let raw = self.get();
+        // 把 \r\n / \r 映射回原文 UTF-16 偏移，避免 CRLF 输入破坏段落高亮与同步滚动
+        let mut normalized = String::with_capacity(raw.len());
+        let mut utf16_map: Vec<usize> = Vec::with_capacity(raw.len() + 1);
+        let mut utf16_pos = 0usize;
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let start_u16 = utf16_pos;
+            utf16_pos += ch.len_utf16();
+            if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                    utf16_pos += 1;
+                }
+                utf16_map.push(start_u16);
+                normalized.push('\n');
+            } else {
+                for _ in 0..ch.len_utf8() {
+                    utf16_map.push(start_u16);
+                }
+                normalized.push(ch);
+            }
+        }
+        utf16_map.push(utf16_pos);
+
         let mut cursor = 0;
-        let mut offset = 0;
         let mut ranges = Vec::new();
         for part in parts {
-            let Some(start) = text[cursor..].find(part) else {
+            let Some(rel) = normalized[cursor..].find(part) else {
                 break;
             };
-            offset += text[cursor..cursor + start].encode_utf16().count();
-            let length = part.encode_utf16().count();
-            ranges.push(NSRange::new(offset, length));
-            offset += length;
-            cursor += start + part.len();
+            let start_byte = cursor + rel;
+            let end_byte = start_byte + part.len();
+            let start_u16 = utf16_map[start_byte];
+            let end_u16 = utf16_map[end_byte];
+            ranges.push(NSRange::new(start_u16, end_u16.saturating_sub(start_u16)));
+            cursor = end_byte;
         }
         ranges
     }
@@ -996,9 +1049,19 @@ impl Editor {
         let layout = unsafe { self.text.layoutManager() }.unwrap();
         let container = unsafe { self.text.textContainer() }.unwrap();
         layout.ensureLayoutForTextContainer(&container);
+        let text_len = self.text.string().length();
+        let total_glyphs = layout.numberOfGlyphs();
         let mut positions = Vec::new();
         for range in ranges {
+            if text_len == 0 || total_glyphs == 0 || range.location >= text_len {
+                positions.push(positions.last().copied().unwrap_or(0.));
+                continue;
+            }
             let glyph = layout.glyphIndexForCharacterAtIndex(range.location);
+            if glyph >= total_glyphs {
+                positions.push(positions.last().copied().unwrap_or(0.));
+                continue;
+            }
             let bounds = layout
                 .boundingRectForGlyphRange_inTextContainer(NSRange::new(glyph, 1), &container);
             positions.push(bounds.origin.y);

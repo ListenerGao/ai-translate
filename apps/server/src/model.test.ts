@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { ManagedModel, type ManagedModelOptions } from "./model.ts";
+import { ExternalModel, ManagedModel, type ManagedModelOptions } from "./model.ts";
 
 const FAKE = fileURLToPath(new URL("../../../tests/fake-llama-server.sh", import.meta.url));
 const MAIN = fileURLToPath(new URL("./main.ts", import.meta.url));
@@ -294,5 +294,13 @@ describe("ManagedModel", () => {
     const noCommand = await make({ command: join(dir, "no-such-llama-server") });
     await assert.rejects(translateOnce(noCommand, "No command."), serverError(/找不到 .*brew install llama\.cpp/));
     assert.equal(startCount(), 0);
+  });
+
+  test("ExternalModel 构造时拒绝非本机地址，防止 status() 外发请求", () => {
+    assert.throws(
+      () => new ExternalModel({ endpoint: "https://example.com", apiKey: "k" }),
+      (err: unknown) => err instanceof TranslateError && err.code === "endpoint",
+    );
+    assert.doesNotThrow(() => new ExternalModel({ endpoint: "http://127.0.0.1:8792/", apiKey: "k" }));
   });
 });

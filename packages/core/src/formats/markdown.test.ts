@@ -157,4 +157,16 @@ describe("Markdown 块", () => {
     );
     assert.equal(doc.render(new Map([[doc.units[1]!.id, "嵌套"]])), ">Plain quote\n> > 嵌套\n");
   });
+
+  test("引用内 --- 不当成 front matter、空表格单元格不翻倍空格、深嵌套不爆栈", () => {
+    const quoted = parseMarkdown("> ---\n> Quoted text\n> ---\n");
+    assert.deepEqual(quoted.units.map((u) => u.text), ["Quoted text"]);
+
+    const table = parseMarkdown("| A |   |\n|---|---|\n| Hello |   |\n");
+    const out = table.render(new Map([[table.units[1]!.id, "你好"]]));
+    assert.equal(out, "| A |   |\n|---|---|\n| 你好 |   |\n");
+
+    assert.doesNotThrow(() => parseMarkdown(`${"> ".repeat(500)}Hello\n`));
+    assert.doesNotThrow(() => parseMarkdown(`${"[".repeat(500)}a${"](x)".repeat(500)}\n`));
+  });
 });
